@@ -216,11 +216,16 @@ test "market: continuous tiered margin golden vectors and boundary continuity" {
     assert mm_250k == 1_200_000_000
     assert mm_250k_p1 == 1_200_000_001
 
-    // Top of Tier 2 ($1,000,000) & 1 micro-dollar above -> MaxNotionalExceeded
+    // Top of Tier 2 ($1,000,000) & 1 micro-dollar above -> strict fails, clamped returns Tier 2
     assert maintenance_margin(spec, 1_000_000_000_000)? == 8_700_000_000
     assert initial_margin(spec, 1_000_000_000_000)? == 50_000_000_000
     assert (try select_tier(spec, 1_000_000_000_001)) == .Err(Error.MaxNotionalExceeded)
     assert (try maintenance_margin(spec, 1_000_000_000_001)) == .Err(Error.MaxNotionalExceeded)
+    assert select_tier_clamped(spec, 50_000_000_000)? == spec.tiers[0]
+    assert select_tier_clamped(spec, 50_000_000_001)? == spec.tiers[1]
+    assert select_tier_clamped(spec, 250_000_000_000)? == spec.tiers[1]
+    assert select_tier_clamped(spec, 1_000_000_000_001)? == spec.tiers[2]
+    assert select_tier_clamped(spec, std.u64.MAX)? == spec.tiers[2]
 
     // Non-round tier boundary continuity (not divisible by 10_000)
     let odd_tiers: Vec<MarginTier> = build_continuous_tiers([
@@ -415,17 +420,18 @@ test "isolated: Long and Short golden vectors verified against Python Fraction o
     assert m1.maintenance_margin == 132_000_000
     assert m1.margin_ratio_bps == 353
     assert m1.bankruptcy_price == 58_500_500_000
-    assert m1.liquidation_price == 58_735_441_768
+    assert m1.liquidation_price == 58_735_441_769
     assert !m1.is_liquidatable
     assert m1.bankruptcy_price < m1.liquidation_price
 
-    // At mark == liquidation_price: equity <= maintenance_margin AND is_liquidatable!
+    // At mark == liquidation_price: exact discrete breach (equity <= maintenance_margin)
     let m1_liq: IsolatedMetrics = evaluate_isolated_position(p_long, spec, m1.liquidation_price)?
-    assert m1_liq.equity == 117_470_884i64
-    assert m1_liq.maintenance_margin == 117_470_884
     assert m1_liq.equity <= m1_liq.maintenance_margin.to_i64()
-    assert m1_liq.margin_ratio_bps == 10_000
     assert m1_liq.is_liquidatable
+    // At mark == liquidation_price + 1: strictly solvent (equity > maintenance_margin)
+    let m1_above: IsolatedMetrics = evaluate_isolated_position(p_long, spec, m1.liquidation_price + 1)?
+    assert m1_above.equity > m1_above.maintenance_margin.to_i64()
+    assert !m1_above.is_liquidatable
 
     // At mark == bankruptcy_price: equity == 0 and margin_ratio_bps == u64.MAX
     let m1_bp: IsolatedMetrics = evaluate_isolated_position(p_long, spec, m1.bankruptcy_price)?
@@ -439,25 +445,18 @@ test "isolated: Long and Short golden vectors verified against Python Fraction o
     assert m1_neg_eq.margin_ratio_bps == std.u64.MAX
     assert m1_neg_eq.is_liquidatable
 
-    // Fractional qty where mark_price > liquidation_price STILL hits exact equity == mm_i64
-    // (kills `equity <= mm_i64` -> `equity < mm_i64` independently of `liq_by_price`)
-    // Long 0.01 BTC (qty=10_000) @ $100 (100_000_000), collateral $1 (1_000_000):
-    // Wait: at mark $1_000_000, uPnL = floor(-99_000_000 * 10_000 / 1_000_000) = -990_000 -> eq = 10_000.
-    // Let's use exact: qty = 10_000 (0.01), entry = 100_000_000, collat = 100_000 ($0.10):
-    // P* = (10000 * (10^12 - 10^11)) / (10000 * 9960) = 900_000_000_000 / 9_960 = 90_361_445.78 -> liq_price = 90_361_446.
-    // At mark = 90_361_447 (strictly > liq_price!):
-    //   uPnL = floor(-9_638_553 * 10_000 / 1_000_000) = floor(-96_385.53) = -96_386 -> eq = 3_614
-    //   notional = ceil(903_614_470_000 / 1_000_000) = 903_615 -> mm = ceil(903_615 * 40 / 10_000) = ceil(3_614.46) = 3_615 (eq < mm).
-    // At mark = 90_361_501 (strictly > liq_price!):
-    //   uPnL = floor(-9_638_499 * 10_000 / 1_000_000) = floor(-96_384.99) = -96_385 -> eq = 3_615!
-    //   notional = ceil(903_615_010_000 / 1_000_000) = 903_616 -> mm = ceil(903_616 * 40 / 10_000) = ceil(3_614.464) = 3_615!
-    // EXACTLY equity == 3_615 == mm while mark_price (90_361_501) > liquidation_price (90_361_446)!
+    // Fractional qty exact discrete liquidation parity:
+    // Long 0.01 BTC (qty=10_000) @ $100 (100_000_000), collateral $0.10 (100_000):
+    // Exact highest discrete breach price is 90_361_599 (equity == mm == 3_615); 90_361_600 is solvent!
     let p_eq_mm: Position = make_pos(1u32, PositionSide.Long, MarginMode.Isolated, 10_000, 100_000_000, 100_000)
-    let m_eq_mm: IsolatedMetrics = evaluate_isolated_position(p_eq_mm, spec, 90_361_501)?
-    assert m_eq_mm.liquidation_price == 90_361_446
+    let m_eq_mm: IsolatedMetrics = evaluate_isolated_position(p_eq_mm, spec, 90_361_599)?
+    assert m_eq_mm.liquidation_price == 90_361_599
     assert m_eq_mm.equity == 3_615i64
     assert m_eq_mm.maintenance_margin == 3_615
     assert m_eq_mm.is_liquidatable
+    let m_eq_mm_above: IsolatedMetrics = evaluate_isolated_position(p_eq_mm, spec, 90_361_600)?
+    assert m_eq_mm_above.equity > m_eq_mm_above.maintenance_margin.to_i64()
+    assert !m_eq_mm_above.is_liquidatable
 
     // Vector 2: Isolated Short 1.0 BTC @ $65,000.50, collateral $6,500.00, mark $64,000.00 (Tier 1)
     let p_short: Position = make_pos(1u32, PositionSide.Short, MarginMode.Isolated, 1_000_000, 65_000_500_000, 6_500_000_000)
@@ -499,18 +498,20 @@ test "isolated: cross-tier liquidation transitions, fractional rounding, and ful
     assert m3.initial_margin == 13_750_000_000
     assert m3.maintenance_margin == 1_450_000_000
     assert m3.bankruptcy_price == 36_000_000_000
-    assert m3.liquidation_price == 36_170_854_272
-    assert isolated_liquidation_price(p_long5, spec)? == 36_170_854_272
+    assert m3.liquidation_price == 36_170_854_271
+    assert isolated_liquidation_price(p_long5, spec)? == 36_170_854_271
     assert !m3.is_liquidatable
 
-    // At mark == liq_price: conservative trigger fires early (is_liquidatable == true)
+    // At mark == liq_price: exact discrete breach (equity <= maintenance_margin)
     let m3_at_liq: IsolatedMetrics = evaluate_isolated_position(p_long5, spec, m3.liquidation_price)?
+    assert m3_at_liq.equity == 854_271_355i64
+    assert m3_at_liq.maintenance_margin == 854_271_357
+    assert m3_at_liq.equity <= m3_at_liq.maintenance_margin.to_i64()
     assert m3_at_liq.is_liquidatable
-    // At mark == liq_price - 1: strictly equity <= maintenance_margin
-    let m3_below: IsolatedMetrics = evaluate_isolated_position(p_long5, spec, m3.liquidation_price - 1)?
-    assert m3_below.equity == 854_271_355i64
-    assert m3_below.maintenance_margin == 854_271_357
-    assert m3_below.equity <= m3_below.maintenance_margin.to_i64()
+    // At mark == liq_price + 1: strictly solvent
+    let m3_above: IsolatedMetrics = evaluate_isolated_position(p_long5, spec, m3.liquidation_price + 1)?
+    assert m3_above.equity > m3_above.maintenance_margin.to_i64()
+    assert !m3_above.is_liquidatable
 
     // Vector 4: Short 2.0 BTC @ $100,000 (Tier 1 at entry) rises into Tier 2 at liquidation!
     let p_short2: Position = make_pos(1u32, PositionSide.Short, MarginMode.Isolated, 2_000_000, 100_000_000_000, 100_000_000_000)
@@ -519,16 +520,18 @@ test "isolated: cross-tier liquidation transitions, fractional rounding, and ful
     assert m4.unrealized_pnl == -20_000_000_000i64
     assert m4.equity == 80_000_000_000i64
     assert m4.bankruptcy_price == 150_000_000_000
-    assert m4.liquidation_price == 149_158_415_841
-    assert isolated_liquidation_price(p_short2, spec)? == 149_158_415_841
+    assert m4.liquidation_price == 149_158_415_842
+    assert isolated_liquidation_price(p_short2, spec)? == 149_158_415_842
     assert !m4.is_liquidatable
 
     let m4_at_liq: IsolatedMetrics = evaluate_isolated_position(p_short2, spec, m4.liquidation_price)?
+    assert m4_at_liq.equity == 1_683_168_316i64
+    assert m4_at_liq.maintenance_margin == 1_683_168_317
+    assert m4_at_liq.equity <= m4_at_liq.maintenance_margin.to_i64()
     assert m4_at_liq.is_liquidatable
-    let m4_above: IsolatedMetrics = evaluate_isolated_position(p_short2, spec, m4.liquidation_price + 1)?
-    assert m4_above.equity == 1_683_168_316i64
-    assert m4_above.maintenance_margin == 1_683_168_317
-    assert m4_above.equity <= m4_above.maintenance_margin.to_i64()
+    let m4_below: IsolatedMetrics = evaluate_isolated_position(p_short2, spec, m4.liquidation_price - 1)?
+    assert m4_below.equity > m4_below.maintenance_margin.to_i64()
+    assert !m4_below.is_liquidatable
 
     // Fully collateralized Long (collateral >= entry notional): bankruptcy_price == 0, liquidation_price == 0
     let p_full: Position = make_pos(1u32, PositionSide.Long, MarginMode.Isolated, 1_000_000, 10_000_000_000, 12_000_000_000)
@@ -672,9 +675,6 @@ test "cross: can_open_order pre-trade check and cross error paths" {
     let specs: Vec<MarketSpec> = [btc.clone(), eth]
     let marks: Vec<u64> = [60_000_000_000, 3_000_000_000]
 
-    let acct: CrossAccountSummary = evaluate_cross_account(1_000_000_000i64, [], specs, marks)?
-    assert acct.available_balance == 1_000_000_000
-
     // Order: Long 0.5 BTC @ $60,000 -> notional $30,000, Tier 0 im (1%) = $300, fee (5 bps) = $15, total = $315
     let ord_ok: OrderRequest = OrderRequest {
         market_id: 1u32,
@@ -682,7 +682,7 @@ test "cross: can_open_order pre-trade check and cross error paths" {
         qty: 500_000,
         limit_price: 60_000_000_000,
     }
-    let chk_ok: OrderMarginCheck = can_open_order(acct, ord_ok, btc)?
+    let chk_ok: OrderMarginCheck = can_open_order(1_000_000_000i64, [], specs, marks, ord_ok)?
     assert chk_ok.allowed
     assert chk_ok.order_notional == 30_000_000_000
     assert chk_ok.required_initial_margin == 300_000_000
@@ -692,39 +692,45 @@ test "cross: can_open_order pre-trade check and cross error paths" {
     assert chk_ok.shortfall == 0
 
     // Exact boundary: available_balance == total_required ($315) -> allowed!
-    let acct_exact: CrossAccountSummary = evaluate_cross_account(315_000_000i64, [], specs, marks)?
-    let chk_exact: OrderMarginCheck = can_open_order(acct_exact, ord_ok, btc)?
+    let chk_exact: OrderMarginCheck = can_open_order(315_000_000i64, [], specs, marks, ord_ok)?
     assert chk_exact.allowed
     assert chk_exact.shortfall == 0
 
     // 1 micro-dollar short ($314.999999) -> rejected with shortfall == 1!
-    let acct_short: CrossAccountSummary = evaluate_cross_account(314_999_999i64, [], specs, marks)?
-    let chk_short: OrderMarginCheck = can_open_order(acct_short, ord_ok, btc)?
+    let chk_short: OrderMarginCheck = can_open_order(314_999_999i64, [], specs, marks, ord_ok)?
     assert !chk_short.allowed
     assert chk_short.shortfall == 1
 
-    // Unhealthy account rejected even if caller passes non-zero available_balance in summary
-    let unhealthy_acct: CrossAccountSummary = CrossAccountSummary {
-        wallet_balance: 1_000_000_000i64,
-        total_notional: 0,
-        total_unrealized_pnl: 0i64,
-        total_equity: 1_000_000_000i64,
-        total_initial_margin: 0,
-        total_maintenance_margin: 0,
-        available_balance: 1_000_000_000,
-        margin_ratio_bps: 0,
-        health_status: AccountHealth.Liquidatable,
+    // Unhealthy account (InitialMarginBreach) rejected even on a zero-fee reducing order
+    // (kills `health_status == Healthy && has_balance` -> `has_balance`)
+    let zero_fee_btc: MarketSpec = MarketSpec {
+        market_id: 1u32,
+        max_leverage: 100u32,
+        tiers: btc.tiers.clone(),
+        fee_bps: 0u32,
+        tick_size: 100_000,
     }
-    let chk_unhealthy: OrderMarginCheck = can_open_order(unhealthy_acct, ord_ok, btc)?
+    let existing_long: Vec<Position> = [
+        make_pos(1u32, PositionSide.Long, MarginMode.Cross, 500_000, 60_000_000_000, 0),
+    ]
+    let reduce_ord: OrderRequest = OrderRequest {
+        market_id: 1u32,
+        side: PositionSide.Short,
+        qty: 200_000,
+        limit_price: 60_000_000_000,
+    }
+    // Wallet $200 < IM $300 (> MM $120) -> InitialMarginBreach, available_balance == 0, total_required == 0
+    let chk_unhealthy: OrderMarginCheck = can_open_order(200_000_000i64, existing_long, [zero_fee_btc], [60_000_000_000], reduce_ord)?
+    assert chk_unhealthy.total_required == 0
     assert !chk_unhealthy.allowed
     assert chk_unhealthy.shortfall == 0
 
     // can_open_order validation errors
-    assert (try can_open_order(acct, OrderRequest { market_id: 99u32, side: PositionSide.Long, qty: 1, limit_price: 1 }, btc))
+    assert (try can_open_order(1_000_000_000i64, [], specs, marks, OrderRequest { market_id: 99u32, side: PositionSide.Long, qty: 1, limit_price: 1 }))
         == .Err(Error.MarketNotFound)
-    assert (try can_open_order(acct, OrderRequest { market_id: 1u32, side: PositionSide.Long, qty: 0, limit_price: 1 }, btc))
+    assert (try can_open_order(1_000_000_000i64, [], specs, marks, OrderRequest { market_id: 1u32, side: PositionSide.Long, qty: 0, limit_price: 1 }))
         == .Err(Error.ZeroQuantity)
-    assert (try can_open_order(acct, OrderRequest { market_id: 1u32, side: PositionSide.Long, qty: 1, limit_price: 0 }, btc))
+    assert (try can_open_order(1_000_000_000i64, [], specs, marks, OrderRequest { market_id: 1u32, side: PositionSide.Long, qty: 1, limit_price: 0 }))
         == .Err(Error.InvalidPrice)
 
     // evaluate_cross_account validation errors
@@ -927,12 +933,13 @@ test "seeded fuzz: liquidation safety, tier monotonicity, funding zero-sum conse
 
         if is_long {
             assert metrics.bankruptcy_price <= metrics.liquidation_price
-            if metrics.liquidation_price > 1 {
+            if metrics.liquidation_price > 0 {
                 let at_liq: IsolatedMetrics = evaluate_isolated_position(pos, spec, metrics.liquidation_price)?
+                assert at_liq.equity <= at_liq.maintenance_margin.to_i64()
                 assert at_liq.is_liquidatable
-                let below_liq: IsolatedMetrics = evaluate_isolated_position(pos, spec, metrics.liquidation_price - 1)?
-                assert below_liq.equity <= below_liq.maintenance_margin.to_i64()
-                assert below_liq.is_liquidatable
+                let above_liq: IsolatedMetrics = evaluate_isolated_position(pos, spec, metrics.liquidation_price + 1)?
+                assert above_liq.equity > above_liq.maintenance_margin.to_i64()
+                assert !above_liq.is_liquidatable
             }
             if metrics.bankruptcy_price > 1 {
                 let bp_upnl: i64 = unrealized_pnl(pos, metrics.bankruptcy_price - 1)?
@@ -940,13 +947,13 @@ test "seeded fuzz: liquidation safety, tier monotonicity, funding zero-sum conse
             }
         } else {
             assert metrics.liquidation_price <= metrics.bankruptcy_price
-            let liq_notional: u64 = position_notional(qty, metrics.liquidation_price + 1)?
-            if liq_notional <= n2 {
-                let at_liq: IsolatedMetrics = evaluate_isolated_position(pos, spec, metrics.liquidation_price)?
-                assert at_liq.is_liquidatable
-                let above_liq: IsolatedMetrics = evaluate_isolated_position(pos, spec, metrics.liquidation_price + 1)?
-                assert above_liq.equity <= above_liq.maintenance_margin.to_i64()
-                assert above_liq.is_liquidatable
+            let at_liq: IsolatedMetrics = evaluate_isolated_position(pos, spec, metrics.liquidation_price)?
+            assert at_liq.equity <= at_liq.maintenance_margin.to_i64()
+            assert at_liq.is_liquidatable
+            if metrics.liquidation_price > 1 {
+                let below_liq: IsolatedMetrics = evaluate_isolated_position(pos, spec, metrics.liquidation_price - 1)?
+                assert below_liq.equity > below_liq.maintenance_margin.to_i64()
+                assert !below_liq.is_liquidatable
             }
             let bp_upnl: i64 = unrealized_pnl(pos, metrics.bankruptcy_price + 1)?
             assert collat.to_i64() + bp_upnl <= 0i64
@@ -997,4 +1004,352 @@ test "seeded fuzz: liquidation safety, tier monotonicity, funding zero-sum conse
     }
 
     assert seed < std.u64.MAX
+}
+
+
+// =============================================================================
+// 8. Hardening Regression Suite (Astra + Fable Validated Findings 1-5)
+// =============================================================================
+
+test "regression 1: can_open_order blocks tier-splitting and max_notional bypass" {
+    let btc: MarketSpec = btc_market_spec()?
+    let specs: Vec<MarketSpec> = [btc.clone()]
+    let marks: Vec<u64> = [60_000_000_000]
+
+    // Existing Cross Long 0.8 BTC @ $60k = $48,000 (Tier 0: 1% IM = $480).
+    // Adding Long 0.2 BTC @ $60k ($12,000) pushes combined exposure to 1.0 BTC = $60,000
+    // (Tier 1: 2% IM = $1,200). Incremental IM MUST be $1,200 - $480 = $720 (not $120!),
+    // plus fee $6 = $726 total required!
+    let existing_long: Vec<Position> = [
+        make_pos(1u32, PositionSide.Long, MarginMode.Cross, 800_000, 60_000_000_000, 0),
+    ]
+    let add_ord: OrderRequest = OrderRequest {
+        market_id: 1u32,
+        side: PositionSide.Long,
+        qty: 200_000,
+        limit_price: 60_000_000_000,
+    }
+    // Wallet $1,100 -> available $620 < $726 -> REJECTED with shortfall $106!
+    let chk_rej: OrderMarginCheck = can_open_order(1_100_000_000i64, existing_long, specs, marks, add_ord)?
+    assert !chk_rej.allowed
+    assert chk_rej.order_notional == 12_000_000_000
+    assert chk_rej.required_initial_margin == 720_000_000
+    assert chk_rej.estimated_fee == 6_000_000
+    assert chk_rej.total_required == 726_000_000
+    assert chk_rej.available_balance == 620_000_000
+    assert chk_rej.shortfall == 106_000_000
+
+    // Wallet $1,206 -> available $726 == $726 -> ALLOWED!
+    let chk_allow: OrderMarginCheck = can_open_order(1_206_000_000i64, existing_long, specs, marks, add_ord)?
+    assert chk_allow.allowed
+    assert chk_allow.shortfall == 0
+
+    // Same-market split positions in evaluate_cross_account aggregate into Tier 1 (not Tier 0!)
+    let split_longs: Vec<Position> = [
+        make_pos(1u32, PositionSide.Long, MarginMode.Cross, 500_000, 60_000_000_000, 0),
+        make_pos(1u32, PositionSide.Long, MarginMode.Cross, 500_000, 60_000_000_000, 0),
+    ]
+    let split_summary: CrossAccountSummary = evaluate_cross_account(2_000_000_000i64, split_longs, specs, marks)?
+    assert split_summary.total_notional == 60_000_000_000
+    assert split_summary.total_initial_margin == 1_200_000_000
+    assert split_summary.total_maintenance_margin == 250_000_000
+
+    // Same-side Short tier-splitting also blocked
+    let existing_short: Vec<Position> = [
+        make_pos(1u32, PositionSide.Short, MarginMode.Cross, 800_000, 60_000_000_000, 0),
+    ]
+    let add_short: OrderRequest = OrderRequest {
+        market_id: 1u32,
+        side: PositionSide.Short,
+        qty: 200_000,
+        limit_price: 60_000_000_000,
+    }
+    let chk_short_add: OrderMarginCheck = can_open_order(1_100_000_000i64, existing_short, specs, marks, add_short)?
+    assert !chk_short_add.allowed
+    assert chk_short_add.required_initial_margin == 720_000_000
+
+    // Splitting past top-tier max_notional ($1,000,000): 15 BTC ($900k) + 3 BTC ($180k) -> MaxNotionalExceeded
+    let near_cap: Vec<Position> = [
+        make_pos(1u32, PositionSide.Long, MarginMode.Cross, 15_000_000, 60_000_000_000, 0),
+    ]
+    let push_over: OrderRequest = OrderRequest {
+        market_id: 1u32,
+        side: PositionSide.Long,
+        qty: 3_000_000,
+        limit_price: 60_000_000_000,
+    }
+    assert (try can_open_order(200_000_000_000i64, near_cap, specs, marks, push_over))
+        == .Err(Error.MaxNotionalExceeded)
+
+    // Opposite-side netting: partial reduce, full close, smaller flip, larger flip, and over-cap flip
+    let existing_1btc: Vec<Position> = [
+        make_pos(1u32, PositionSide.Long, MarginMode.Cross, 1_000_000, 60_000_000_000, 0),
+    ]
+    // Partial reduce (Short 0.4 BTC): incremental IM == 0, fee == $12
+    let chk_red: OrderMarginCheck = can_open_order(
+        5_000_000_000i64,
+        existing_1btc,
+        specs,
+        marks,
+        OrderRequest { market_id: 1u32, side: PositionSide.Short, qty: 400_000, limit_price: 60_000_000_000 },
+    )?
+    assert chk_red.allowed
+    assert chk_red.required_initial_margin == 0
+    assert chk_red.estimated_fee == 12_000_000
+
+    // Full close (Short 1.0 BTC): incremental IM == 0
+    let chk_close: OrderMarginCheck = can_open_order(
+        5_000_000_000i64,
+        existing_1btc,
+        specs,
+        marks,
+        OrderRequest { market_id: 1u32, side: PositionSide.Short, qty: 1_000_000, limit_price: 60_000_000_000 },
+    )?
+    assert chk_close.allowed
+    assert chk_close.required_initial_margin == 0
+
+    // Smaller flip (Short 1.8 BTC -> net Short 0.8 BTC, Tier 0 IM $480 <= existing $1,200): incremental IM == 0
+    let chk_flip_sm: OrderMarginCheck = can_open_order(
+        5_000_000_000i64,
+        existing_1btc,
+        specs,
+        marks,
+        OrderRequest { market_id: 1u32, side: PositionSide.Short, qty: 1_800_000, limit_price: 60_000_000_000 },
+    )?
+    assert chk_flip_sm.allowed
+    assert chk_flip_sm.required_initial_margin == 0
+
+    // Larger flip (Short 3.0 BTC -> net Short 2.0 BTC = $120k, Tier 1 IM $2,400 -> incremental $1,200)
+    let chk_flip_lg: OrderMarginCheck = can_open_order(
+        5_000_000_000i64,
+        existing_1btc,
+        specs,
+        marks,
+        OrderRequest { market_id: 1u32, side: PositionSide.Short, qty: 3_000_000, limit_price: 60_000_000_000 },
+    )?
+    assert chk_flip_lg.allowed
+    assert chk_flip_lg.required_initial_margin == 1_200_000_000
+    assert chk_flip_lg.estimated_fee == 90_000_000
+
+    // Over-cap flip (Short 20.0 BTC -> net Short 19.0 BTC = $1.14M > $1M) -> MaxNotionalExceeded
+    assert (try can_open_order(
+        200_000_000_000i64,
+        existing_1btc,
+        specs,
+        marks,
+        OrderRequest { market_id: 1u32, side: PositionSide.Short, qty: 20_000_000, limit_price: 60_000_000_000 },
+    )) == .Err(Error.MaxNotionalExceeded)
+
+    // Marketable Short limit_price < mark_price conservatively priced at max(mark_price, limit_price)
+    let chk_mkt_short: OrderMarginCheck = can_open_order(
+        5_000_000_000i64,
+        [],
+        specs,
+        marks,
+        OrderRequest { market_id: 1u32, side: PositionSide.Short, qty: 500_000, limit_price: 1_000_000 },
+    )?
+    assert chk_mkt_short.order_notional == 500_000
+    assert chk_mkt_short.required_initial_margin == 300_000_000
+    assert chk_mkt_short.estimated_fee == 15_000_000
+}
+
+test "regression 2: top-tier clamping prevents liquidation denial on over-limit positions" {
+    let btc: MarketSpec = btc_market_spec()?
+    let specs: Vec<MarketSpec> = [btc.clone()]
+
+    // Short 15.0 BTC @ $60k ($900k <= $1M top tier), collateral $50k.
+    // Price surges to $80k -> notional $1.2M > $1M top tier!
+    // Must NOT fail with MaxNotionalExceeded — must evaluate cleanly as bankrupt & liquidatable!
+    let iso_short: Position = make_pos(1u32, PositionSide.Short, MarginMode.Isolated, 15_000_000, 60_000_000_000, 50_000_000_000)
+    let iso_m: IsolatedMetrics = evaluate_isolated_position(iso_short, btc, 80_000_000_000)?
+    assert iso_m.notional == 1_200_000_000_000
+    assert iso_m.unrealized_pnl == -300_000_000_000i64
+    assert iso_m.equity == -250_000_000_000i64
+    // Top tier (mm_bps=100, maint_amt=$1,300): ceil($1.2M * 1%) - $1,300 = $12,000 - $1,300 = $10,700
+    assert iso_m.maintenance_margin == 10_700_000_000
+    assert iso_m.is_liquidatable
+
+    // Same over-limit short in cross margin -> Bankrupt (never MaxNotionalExceeded!)
+    let cross_short: Vec<Position> = [
+        make_pos(1u32, PositionSide.Short, MarginMode.Cross, 15_000_000, 60_000_000_000, 0),
+    ]
+    let cross_m: CrossAccountSummary = evaluate_cross_account(50_000_000_000i64, cross_short, specs, [80_000_000_000])?
+    assert cross_m.total_notional == 1_200_000_000_000
+    assert cross_m.total_maintenance_margin == 10_700_000_000
+    assert cross_m.health_status == AccountHealth.Bankrupt
+
+    // ADL ranking also evaluates over-limit positions cleanly without MaxNotionalExceeded
+    let over_entry_cross: Vec<Position> = [
+        make_pos(1u32, PositionSide.Short, MarginMode.Cross, 15_000_000, 80_000_000_000, 0),
+    ]
+    let adl: Vec<AdlRankEntry> = rank_adl_candidates(over_entry_cross, specs, [70_000_000_000])?
+    assert adl.len() == 1
+    assert adl[0].pnl_pct_bps == 1_250i64
+}
+
+test "regression 3: exact discrete liquidation parity on tiny qty and stair-step rounding" {
+    let btc: MarketSpec = btc_market_spec()?
+
+    // Astra exact input: Long qty=1, entry=100_000_000, collateral=10, mm_bps=40, mark=91_999_999
+    let p_astra: Position = make_pos(1u32, PositionSide.Long, MarginMode.Isolated, 1, 100_000_000, 10)
+    let m_astra: IsolatedMetrics = evaluate_isolated_position(p_astra, btc, 91_999_999)?
+    assert m_astra.liquidation_price == 91_999_999
+    assert m_astra.equity == 1i64
+    assert m_astra.maintenance_margin == 1
+    assert m_astra.is_liquidatable
+
+    let m_astra_above: IsolatedMetrics = evaluate_isolated_position(p_astra, btc, 92_000_000)?
+    assert m_astra_above.equity == 2i64
+    assert m_astra_above.maintenance_margin == 1
+    assert !m_astra_above.is_liquidatable
+
+    // Non-monotonic stair-step case: Long qty=1, entry=100_000_000, collat=51, mm_bps=5000
+    // At p=100_000_000 eq=51 > mm=50, at p=100_000_001..100_999_999 eq=51 <= mm=51, at p=101_000_000 eq=52 > mm=51
+    let stair_tiers: Vec<MarginTier> = build_continuous_tiers([
+        TierInput { max_notional: 1_000_000_000, im_bps: 6000u32, mm_bps: 5000u32 },
+    ])?
+    let stair_spec: MarketSpec = MarketSpec {
+        market_id: 1u32,
+        max_leverage: 2u32,
+        tiers: stair_tiers,
+        fee_bps: 0u32,
+        tick_size: 1,
+    }
+    let p_stair: Position = make_pos(1u32, PositionSide.Long, MarginMode.Isolated, 1, 100_000_000, 51)
+    let m_stair: IsolatedMetrics = evaluate_isolated_position(p_stair, stair_spec, 100_999_999)?
+    assert m_stair.liquidation_price == 100_999_999
+    assert m_stair.equity == 51i64
+    assert m_stair.maintenance_margin == 51
+    assert m_stair.is_liquidatable
+    let m_stair_above: IsolatedMetrics = evaluate_isolated_position(p_stair, stair_spec, 101_000_000)?
+    assert m_stair_above.equity == 52i64
+    assert !m_stair_above.is_liquidatable
+
+    // Exercise d == 2 modular search recursion AND unreachable (.None) gcd branch on high mm_bps
+    let high_mm_tiers: Vec<MarginTier> = build_continuous_tiers([
+        TierInput { max_notional: 1_000_000_000, im_bps: 9000u32, mm_bps: 8000u32 },
+    ])?
+    let high_mm_spec: MarketSpec = MarketSpec {
+        market_id: 1u32,
+        max_leverage: 2u32,
+        tiers: high_mm_tiers,
+        fee_bps: 0u32,
+        tick_size: 1,
+    }
+    // Q=333_333, E=1001 -> r_E = 333_333; exercises modular range recursion in d==2
+    let p_mod: Position = make_pos(1u32, PositionSide.Long, MarginMode.Isolated, 333_333, 1_001, 100)
+    let lp_mod: u64 = isolated_liquidation_price(p_mod, high_mm_spec)?
+    assert lp_mod > 0
+    let m_mod_at: IsolatedMetrics = evaluate_isolated_position(p_mod, high_mm_spec, lp_mod)?
+    assert m_mod_at.equity <= m_mod_at.maintenance_margin.to_i64()
+    assert m_mod_at.is_liquidatable
+    let m_mod_above: IsolatedMetrics = evaluate_isolated_position(p_mod, high_mm_spec, lp_mod + 1)?
+    assert m_mod_above.equity > m_mod_above.maintenance_margin.to_i64()
+    assert !m_mod_above.is_liquidatable
+
+    // Q=250_000, E=10 -> r_E = 500_000; Q=500_000, E=1 -> r_E=500_000 (gcd(Q,S)=500_000 >= r_E -> .None in d==2)
+    let p_gcd: Position = make_pos(1u32, PositionSide.Long, MarginMode.Isolated, 500_000, 101, 10)
+    let lp_gcd: u64 = isolated_liquidation_price(p_gcd, high_mm_spec)?
+    assert lp_gcd > 0
+    let m_gcd_at: IsolatedMetrics = evaluate_isolated_position(p_gcd, high_mm_spec, lp_gcd)?
+    assert m_gcd_at.equity <= m_gcd_at.maintenance_margin.to_i64()
+    let m_gcd_above: IsolatedMetrics = evaluate_isolated_position(p_gcd, high_mm_spec, lp_gcd + 1)?
+    assert m_gcd_above.equity > m_gcd_above.maintenance_margin.to_i64()
+
+    // Short already liquidatable even at price == 1 when best_hi >= 1 (entry=2, collat=0 -> p=1 has eq=1 <= mm=1)
+    let p_short_p1: Position = make_pos(1u32, PositionSide.Short, MarginMode.Isolated, 1_000_000, 10, 0)
+    let m_sp1: IsolatedMetrics = evaluate_isolated_position(p_short_p1, high_mm_spec, 1)?
+    assert m_sp1.liquidation_price <= 10
+    let m_sp1_at: IsolatedMetrics = evaluate_isolated_position(p_short_p1, high_mm_spec, m_sp1.liquidation_price)?
+    assert m_sp1_at.equity <= m_sp1_at.maintenance_margin.to_i64()
+    assert m_sp1_at.is_liquidatable
+    let p_short_imm: Position = make_pos(1u32, PositionSide.Short, MarginMode.Isolated, 1_000_000, 2, 0)
+    assert isolated_liquidation_price(p_short_imm, high_mm_spec)? == 1
+
+    // Long exact boundary at n_min:
+    // 1) Solvent tiny-qty Long with r_e > 0 (lhs_min > rhs_min -> liq_price == 0)
+    let p_solv_tiny: Position = make_pos(1u32, PositionSide.Long, MarginMode.Isolated, 1, 500_000, 100)
+    assert isolated_liquidation_price(p_solv_tiny, stair_spec)? == 0
+    // 2) Exact lhs_min == rhs_min for offset == 2 (qty=1, entry=500_000, collat=2, mm_bps=5000 -> liq_price == 499_999)
+    let p_eq_min: Position = make_pos(1u32, PositionSide.Long, MarginMode.Isolated, 1, 500_000, 2)
+    assert isolated_liquidation_price(p_eq_min, stair_spec)? == 499_999
+    // 3) Plateau walk hits p <= step and exits cleanly with 0 (qty=1, entry=2_000_000, collat=4, mm_bps=6000)
+    let mm60_tiers: Vec<MarginTier> = build_continuous_tiers([
+        TierInput { max_notional: 1_000_000_000, im_bps: 7000u32, mm_bps: 6000u32 },
+    ])?
+    let mm60_spec: MarketSpec = MarketSpec {
+        market_id: 1u32,
+        max_leverage: 2u32,
+        tiers: mm60_tiers,
+        fee_bps: 0u32,
+        tick_size: 1,
+    }
+    let p_step_under: Position = make_pos(1u32, PositionSide.Long, MarginMode.Isolated, 1, 2_000_000, 4)
+    assert isolated_liquidation_price(p_step_under, mm60_spec)? == 0
+    let p_step_eq: Position = make_pos(1u32, PositionSide.Long, MarginMode.Isolated, 1, 2_000_001, 4)
+    assert isolated_liquidation_price(p_step_eq, mm60_spec)? == 0
+}
+
+test "regression 4: multi-tier short ignores overflowing non-minimal upper-tier candidate" {
+    // Astra exact input: Short qty=1, entry=10^11, collateral=10_000, mark=109_000_000_000,
+    // tiers=[(10^15, 200, 100), (2*10^15, 1000, 500)]
+    let tiers: Vec<MarginTier> = build_continuous_tiers([
+        TierInput { max_notional: 1_000_000_000_000_000, im_bps: 200u32, mm_bps: 100u32 },
+        TierInput { max_notional: 2_000_000_000_000_000, im_bps: 1000u32, mm_bps: 500u32 },
+    ])?
+    let spec: MarketSpec = MarketSpec {
+        market_id: 1u32,
+        max_leverage: 50u32,
+        tiers,
+        fee_bps: 5u32,
+        tick_size: 1,
+    }
+    let pos: Position = make_pos(1u32, PositionSide.Short, MarginMode.Isolated, 1, 100_000_000_000, 10_000)
+
+    let m: IsolatedMetrics = evaluate_isolated_position(pos, spec, 109_000_000_000)?
+    assert m.liquidation_price == 108_909_000_001
+    assert m.is_liquidatable
+
+    // Exact discrete boundary verification
+    let m_at: IsolatedMetrics = evaluate_isolated_position(pos, spec, 108_909_000_001)?
+    assert m_at.equity <= m_at.maintenance_margin.to_i64()
+    assert m_at.is_liquidatable
+    let m_below: IsolatedMetrics = evaluate_isolated_position(pos, spec, 108_909_000_000)?
+    assert m_below.equity > m_below.maintenance_margin.to_i64()
+    assert !m_below.is_liquidatable
+
+    // Genuinely unrepresentable short liquidation price (> u64.MAX on all tiers) still returns Overflow
+    let p_unrep: Position = make_pos(1u32, PositionSide.Short, MarginMode.Isolated, 1, 1_000_000_000_000_000_000, 100_000_000_000_000)
+    assert (try isolated_liquidation_price(p_unrep, spec)) == .Err(Error.Overflow)
+}
+
+test "regression 5: settle_funding is permutation-invariant without signed accumulator overflow" {
+    // Astra exact input: 4 positions each qty=10^12, mark=5*10^12, rate=10^9 (each cashflow = +/- 5*10^18)
+    let p_l: Position = make_pos(1u32, PositionSide.Long, MarginMode.Cross, 1_000_000_000_000, 5_000_000_000_000, 0)
+    let p_s: Position = make_pos(1u32, PositionSide.Short, MarginMode.Cross, 1_000_000_000_000, 5_000_000_000_000, 0)
+    let mark: u64 = 5_000_000_000_000
+    let rate: i64 = 1_000_000_000i64
+
+    let s_llss: FundingSettlement = settle_funding([p_l, p_l, p_s, p_s], mark, rate)?
+    let s_lsls: FundingSettlement = settle_funding([p_l, p_s, p_l, p_s], mark, rate)?
+    let s_ssll: FundingSettlement = settle_funding([p_s, p_s, p_l, p_l], mark, rate)?
+
+    assert s_llss.total_paid == 10_000_000_000_000_000_000u64
+    assert s_llss.total_received == 10_000_000_000_000_000_000u64
+    assert s_llss.protocol_dust == 0i64
+    assert s_lsls.total_paid == s_llss.total_paid
+    assert s_lsls.total_received == s_llss.total_received
+    assert s_lsls.protocol_dust == 0i64
+    assert s_ssll.total_paid == s_llss.total_paid
+    assert s_ssll.total_received == s_llss.total_received
+    assert s_ssll.protocol_dust == 0i64
+
+    // Unbalanced receivers > payers -> exact negative protocol_dust
+    let s_unbal: FundingSettlement = settle_funding([p_l, p_s, p_s], mark, rate)?
+    assert s_unbal.total_paid == 5_000_000_000_000_000_000u64
+    assert s_unbal.total_received == 10_000_000_000_000_000_000u64
+    assert s_unbal.protocol_dust == -5_000_000_000_000_000_000i64
+
+    // Unbalanced difference > i64.MAX -> Overflow
+    assert (try settle_funding([p_l, p_l], mark, rate)) == .Err(Error.Overflow)
 }

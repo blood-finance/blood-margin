@@ -11,10 +11,10 @@ The package declares **`caps: []`** in `package.blood` and uses zero production 
 | Axis | Verified Status (`Blood 0.0.26 #26b18274`, Apple M4 Max) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production `needs {}` host services · zero IEEE-754 floats |
-| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint (`{"lexicon": true}`) · **12/12** VM & `-O3` · `--guard=underflow` · `--asan` |
-| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (**260 cases**, 26 corpus, **665 edges** observed across multi-tier liquidations, zero-sum funding, and ADL) |
-| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **93.96%** (**171/182** killed, **0 unviable**, 0 timeouts; all 11 survivors are zero-boundary equivalents) |
-| **Native `-O3` Speed** | `bench_evaluate_cross_10_positions`: **10,869 ns/iter** (~1.09 µs/position) · `bench_settle_funding_100_positions`: **5,807.0 ns/iter** (~58.1 ns/position) |
+| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint (`{"lexicon": true}`) · **17/17** VM & `-O3` · `--guard=underflow` · `--asan` |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (**77 cases**, 19 corpus, **765 edges** observed across multi-tier liquidations, zero-sum funding, and ADL) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **91.30%** (**189/207** killed, **0 unviable**, 0 timeouts; all 18 survivors are zero-boundary equivalents) |
+| **Native `-O3` Speed** | `bench_evaluate_cross_10_positions`: **7,427.6 ns/iter** (~0.74 µs/position) · `bench_settle_funding_100_positions`: **4,994.7 ns/iter** (~49.9 ns/position) |
 
 ## Features (`v0.1.0`)
 
@@ -23,12 +23,12 @@ The package declares **`caps: []`** in `package.blood` and uses zero production 
   - Position notional, required initial/maintenance margin, and fees always round **up (`ceil`)**.
   - Unrealized PnL and free collateral always round conservatively (**toward `-infinity` / `floor`**: gains round down, losses round away from zero).
   - Long bankruptcy and liquidation prices round **up (`ceil`)** and Short bankruptcy and liquidation prices round **down (`floor`)** so triggers fire early, never late.
-- **Continuous Tiered Margin Schedules ([`market.blood`](market.blood)):** `build_continuous_tiers` and `validate_market_spec` enforce strictly ascending `max_notional`, `0 < mm_bps < im_bps <= 10_000`, `tiers[0].im_bps >= ceil(10_000 / max_leverage)`, non-decreasing tier rates, and exact boundary continuity `mm(N) = ceil(N * mm_bps / 10_000) - maintenance_amount`.
+- **Continuous Tiered Margin Schedules ([`market.blood`](market.blood)):** `build_continuous_tiers` and `validate_market_spec` enforce strictly ascending `max_notional`, `0 < mm_bps < im_bps <= 10_000`, `tiers[0].im_bps >= ceil(10_000 / max_leverage)`, non-decreasing tier rates, and exact boundary continuity `mm(N) = ceil(N * mm_bps / 10_000) - maintenance_amount`. Strict `select_tier` enforces `max_notional` on pre-trade admission while `select_tier_clamped` clamps over-limit existing positions to the top tier so liquidation and ADL are never blocked on adverse moves.
 - **Isolated & Cross Margin Engine ([`engine.blood`](engine.blood)):**
-  - `evaluate_isolated_position`: computes notional, conservative `unrealized_pnl`, equity, tiered IM/MM, margin ratio (`bps`), bankruptcy price, exact multi-tier liquidation price (automatically handling cross-tier transitions), and `is_liquidatable`.
-  - `evaluate_cross_account` & `can_open_order`: multi-market cross-margin portfolio netting (ring-fencing isolated positions), `AccountHealth` classification (`Healthy`, `InitialMarginBreach`, `Liquidatable`, `Bankrupt`), `available_balance`, and fee-inclusive pre-trade margin checks.
+  - `evaluate_isolated_position` & `isolated_liquidation_price`: computes notional, conservative `unrealized_pnl`, equity, clamped top-tier IM/MM, margin ratio (`bps`), bankruptcy price, exact discrete multi-tier liquidation price with 100% parity against discrete `floor`/`ceil` `equity(p) <= mm(p)` (ignoring overflowing non-minimal upper-tier short candidates), and `is_liquidatable`.
+  - `evaluate_cross_account` & `can_open_order`: multi-market cross-margin portfolio netting (ring-fencing isolated positions and aggregating same-market cross exposure to block tier-splitting), `AccountHealth` classification (`Healthy`, `InitialMarginBreach`, `Liquidatable`, `Bankrupt`), `available_balance`, and incremental-IM + fee pre-trade checks with strict `max_notional` enforcement.
 - **Zero-Sum Funding Settlement & Deterministic ADL ([`funding.blood`](funding.blood)):**
-  - `settle_funding`: single-rounding 192-by-128 funding settlement (`ceil` for payers, `floor` for receivers) with explicit `protocol_dust` tracking and exact conservation (`sum(cashflows) + protocol_dust == 0`, with `0 <= protocol_dust <= positions.len()` on balanced open interest).
+  - `settle_funding`: single-rounding 192-by-128 funding settlement (`ceil` for payers, `floor` for receivers) with permutation-invariant unsigned `total_paid`/`total_received` aggregation, explicit `protocol_dust` tracking, and exact conservation (`sum(cashflows) + protocol_dust == 0`, with `0 <= protocol_dust <= positions.len()` on balanced open interest).
   - `rank_adl_candidates`: strictly integer Auto-Deleveraging priority score (`pnl_pct_bps * effective_leverage_bps`), descending order, deterministic tie-breaking by ascending `position_idx`.
 
 ## Install
@@ -85,8 +85,8 @@ blood bench --samples 10 --min-ms 150
 
 | Benchmark | Sampled Median (`-O3`, Apple M4 Max) | p95 | Peak RSS | Notes |
 | :--- | ---: | ---: | ---: | :--- |
-| `blood_margin.bench_evaluate_cross_10_positions` | **10,869 ns/iter** | 11,108 ns | 1.8 MiB | 10 cross positions across 5 multi-tier markets + pre-trade `can_open_order` check |
-| `blood_margin.bench_settle_funding_100_positions` | **5,807.0 ns/iter** | 6,237.5 ns | 1.8 MiB | 100 balanced perpetual positions (50 Long / 50 Short) with exact 192-by-128 rounding & dust conservation (~17.2M pos/sec) |
+| `blood_margin.bench_evaluate_cross_10_positions` | **7,427.6 ns/iter** | 7,675.9 ns | 1.8 MiB | 10 cross positions across 5 multi-tier markets + tier-aware pre-trade `can_open_order` check |
+| `blood_margin.bench_settle_funding_100_positions` | **4,994.7 ns/iter** | 5,079.4 ns | 1.7 MiB | 100 balanced perpetual positions (50 Long / 50 Short) with exact 192-by-128 rounding & dust conservation (~20.0M pos/sec) |
 
 ## Contributing & Security
 

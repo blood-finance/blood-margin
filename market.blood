@@ -125,7 +125,7 @@ pub fn position_notional(qty: u64, price: u64) -> u64 fails { Error } {
     mul_div_ceil_u64(qty, price, QTY_SCALE)?
 }
 
-/// Internal tier selector assuming `spec` has already been validated.
+/// Internal strict tier selector assuming `spec` has already been validated.
 priv fn select_tier_unchecked(spec: MarketSpec, notional: u64) -> MarginTier fails { Error } {
     for i in 0..spec.tiers.len() {
         let tier: MarginTier = spec.tiers[i]
@@ -136,11 +136,32 @@ priv fn select_tier_unchecked(spec: MarketSpec, notional: u64) -> MarginTier fai
     fail Error.MaxNotionalExceeded
 }
 
+/// Internal clamped tier selector assuming `spec` has already been validated.
+/// Clamps notionals exceeding the highest tier's `max_notional` to the top tier so existing
+/// positions that grow past the top bracket on adverse price moves remain evaluable and liquidatable.
+priv fn select_tier_clamped_unchecked(spec: MarketSpec, notional: u64) -> MarginTier {
+    let last_idx: u64 = spec.tiers.len() - 1
+    for i in 0..last_idx {
+        let tier: MarginTier = spec.tiers[i]
+        if notional <= tier.max_notional {
+            return tier
+        }
+    }
+    spec.tiers[last_idx]
+}
+
 /// Selects the active [`MarginTier`] for `notional`, failing with `Error.MaxNotionalExceeded`
 /// if `notional` exceeds the highest tier's `max_notional`.
 pub fn select_tier(spec: MarketSpec, notional: u64) -> MarginTier fails { Error } {
     validate_market_spec(spec)?
     select_tier_unchecked(spec, notional)?
+}
+
+/// Selects the active [`MarginTier`] for `notional`, clamping notionals above the highest tier's
+/// `max_notional` to the top tier.
+pub fn select_tier_clamped(spec: MarketSpec, notional: u64) -> MarginTier fails { Error } {
+    validate_market_spec(spec)?
+    select_tier_clamped_unchecked(spec, notional)
 }
 
 /// Computes conservative required initial margin `ceil(notional * tier.im_bps / 10_000)`.

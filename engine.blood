@@ -183,13 +183,180 @@ pub fn isolated_bankruptcy_price(pos: Position) -> u64 fails { Error } {
     isolated_bankruptcy_price_validated(pos)?
 }
 
-/// Computes the exact conservative multi-tier isolated liquidation price across all continuous
-/// risk tiers of `spec` using exact 192-by-128 integer arithmetic:
-/// - Long:  `max_i ceil(BPS_SCALE * (Q * E - QTY_SCALE * (C + A_i)) / (Q * (BPS_SCALE - mm_bps_i)))`
-/// - Short: `min_i floor(BPS_SCALE * (Q * E + QTY_SCALE * (C + A_i)) / (Q * (BPS_SCALE + mm_bps_i)))`
+/// Computes exact clamped continuous maintenance margin for `notional` assuming `spec` is valid.
+priv fn mm_clamped_unchecked(spec: MarketSpec, notional: u64) -> u64 fails { Error } {
+    let tier: MarginTier = select_tier_clamped_unchecked(spec, notional)
+    let mm_raw: u64 = mul_div_ceil_u64(notional, tier.mm_bps.to_u64(), BPS_SCALE)?
+    mm_raw - tier.maintenance_amount
+}
+
+/// Evaluates whether an isolated position breaches discrete maintenance margin (`equity <= mm`)
+/// at `price >= 1` using clamped top-tier maintenance margin.
+priv fn is_isolated_liquidatable_at(pos: Position, spec: MarketSpec, price: u64) -> bool fails { Error } {
+    let upnl: i64 = unrealized_pnl(pos, price)?
+    let collat_i64: i64 = pos.isolated_collateral.to_i64()
+    let equity: i64 = collat_i64.checked_add(upnl) catch { _ => fail Error.Overflow }
+    let notional: u64 = position_notional(pos.qty, price)?
+    let mm: u64 = mm_clamped_unchecked(spec, notional)?
+    equity < 0i64 || equity.to_u64() <= mm
+}
+
+/// Computes the upper bound price for a Long position whose discrete notional satisfies
+/// `collateral + N <= mm(N) + N_E + offset`, using bounded monotonic binary search on `N`.
+priv fn max_long_price_for_offset(
+    pos: Position,
+    spec: MarketSpec,
+    n_e: u64,
+    r_e: u64,
+    n_min: u64,
+    n_hi: u64,
+    offset: u64,
+) -> u64 fails { Error } {
+    let c: u64 = pos.isolated_collateral
+    let mm_min: u64 = mm_clamped_unchecked(spec, n_min)?
+    let lhs_min: Wide128 = add_wide128(Wide128 { hi: 0, lo: c }, Wide128 { hi: 0, lo: n_min })?
+    let rhs_min0: Wide128 = add_wide128(Wide128 { hi: 0, lo: mm_min }, Wide128 { hi: 0, lo: n_e })?
+    let rhs_min: Wide128 = add_wide128(rhs_min0, Wide128 { hi: 0, lo: offset })?
+    if lhs_min > rhs_min {
+        return 0
+    }
+    let lo: u64 = n_min
+    let hi: u64 = n_hi
+    for _ in 0..64 {
+        let span: u64 = hi - lo
+        if span == 1 {
+            break
+        }
+        let mid: u64 = lo + span / 2
+        let mm_mid: u64 = mm_clamped_unchecked(spec, mid)?
+        let lhs: Wide128 = add_wide128(Wide128 { hi: 0, lo: c }, Wide128 { hi: 0, lo: mid })?
+        let rhs0: Wide128 = add_wide128(Wide128 { hi: 0, lo: mm_mid }, Wide128 { hi: 0, lo: n_e })?
+        let rhs: Wide128 = add_wide128(rhs0, Wide128 { hi: 0, lo: offset })?
+        if lhs <= rhs {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let plus1: Wide128 = add_wide128(mul_u64_wide(lo, QTY_SCALE), Wide128 { hi: 0, lo: QTY_SCALE + r_e - 1 })?
+    let sub_off: Wide128 = mul_u64_wide(offset, QTY_SCALE)
+    let .Some(num) = sub_wide128(plus1, sub_off) else {
+        return 0
+    }
+    let (p_cap, _) = div_rem_u128_by_u64(num, pos.qty)?
+    p_cap
+}
+
+/// Computes the exact discrete isolated liquidation price for a Long position: the highest
+/// `price >= 1` where discrete `equity(price) <= mm(price)`, or `0` if solvent for all prices.
+priv fn isolated_liquidation_price_long_validated(pos: Position, spec: MarketSpec) -> u64 fails { Error } {
+    let c: u64 = pos.isolated_collateral
+    let qe: Wide128 = mul_u64_wide(pos.qty, pos.entry_price)
+    let (n_e, r_e) = div_rem_u128_by_u64(qe, QTY_SCALE)?
+    let n_min: u64 = mul_div_ceil_u64(pos.qty, 1, QTY_SCALE)?
+
+    // Strict upper bound `n_hi > N_max` across all tiers (half-open `[lo, hi)` invariant).
+    let n_hi: u64 = n_min.saturating_add(1)
+    let n_e_plus3: Wide128 = add_wide128(Wide128 { hi: 0, lo: n_e }, Wide128 { hi: 0, lo: 3 })?
+    for i in 0..spec.tiers.len() {
+        let tier: MarginTier = spec.tiers[i]
+        let ca_w: Wide128 = add_wide128(
+            Wide128 { hi: 0, lo: c },
+            Wide128 { hi: 0, lo: tier.maintenance_amount },
+        )?
+        if sub_wide128(n_e_plus3, ca_w) is .Some(rhs_w) {
+            let num_w: Wide192 = mul_wide128_by_u64(rhs_w, BPS_SCALE)
+            let denom_w: Wide128 = Wide128 { hi: 0, lo: BPS_SCALE - tier.mm_bps.to_u64() }
+            let cand_res: Result<u64, Error> = try div_round_u192_by_u128(num_w, denom_w, true)
+            let cand_hi: u64 = match cand_res {
+                .Ok(v) => v.saturating_add(1)
+                .Err(_) => std.u64.MAX
+            }
+            n_hi = std.num.max(n_hi, cand_hi)
+        }
+    }
+
+    let p_hi: u64 = max_long_price_for_offset(pos, spec, n_e, r_e, n_min, n_hi, 2)?
+    let p_lo: u64 = max_long_price_for_offset(pos, spec, n_e, r_e, n_min, n_hi, 0)?
+
+    // Walk down rightmost edges of consecutive `unrealized_pnl` plateaus from `p_hi` to `p_lo`.
+    let p: u64 = p_hi
+    while p > p_lo {
+        if is_isolated_liquidatable_at(pos, spec, p)? {
+            return p
+        }
+        let p_mod: u64 = ((p % QTY_SCALE) * (pos.qty % QTY_SCALE)) % QTY_SCALE
+        let rem: u64 = (QTY_SCALE + p_mod - r_e) % QTY_SCALE
+        let step: u64 = 1 + rem / pos.qty
+        if p <= step {
+            return p_lo
+        }
+        p -= step
+    }
+    p_lo
+}
+
+/// Computes the exact discrete isolated liquidation price for a Short position: the lowest
+/// `price >= 1` where discrete `equity(price) <= mm(price)`, ignoring overflowing non-minimal
+/// upper-tier candidates when a valid finite lower-tier liquidation price exists.
+priv fn isolated_liquidation_price_short_validated(pos: Position, spec: MarketSpec) -> u64 fails { Error } {
+    let qe: Wide128 = mul_u64_wide(pos.qty, pos.entry_price)
+    let best_hi: u64 = std.u64.MAX
+
+    for i in 0..spec.tiers.len() {
+        let tier: MarginTier = spec.tiers[i]
+        let ca_w: Wide128 = add_wide128(
+            Wide128 { hi: 0, lo: pos.isolated_collateral },
+            Wide128 { hi: 0, lo: tier.maintenance_amount },
+        )?
+        let p_lo: Wide128 = mul_u64_wide(QTY_SCALE, ca_w.lo)
+        let s_ca: Wide128 = Wide128 { hi: p_lo.hi + ca_w.hi * QTY_SCALE, lo: p_lo.lo }
+        let sum_res: Result<Wide128, Error> = try add_wide128(qe, s_ca)
+        let .Ok(sum) = sum_res else {
+            continue
+        }
+        let num: Wide192 = mul_wide128_by_u64(sum, BPS_SCALE)
+        let denom: Wide128 = mul_u64_wide(pos.qty, BPS_SCALE + tier.mm_bps.to_u64())
+        let cand_res: Result<u64, Error> = try div_round_u192_by_u128(num, denom, false)
+        if cand_res is .Ok(cand) {
+            best_hi = std.num.min(best_hi, cand)
+        }
+    }
+
+    let hi: u64 = best_hi.saturating_add(1)
+    let hi_liq_res: Result<bool, Error> = try is_isolated_liquidatable_at(pos, spec, hi)
+    let .Ok(hi_is_liq) = hi_liq_res else {
+        fail Error.Overflow
+    }
+    if !hi_is_liq {
+        fail Error.Overflow
+    }
+    if is_isolated_liquidatable_at(pos, spec, 1)? {
+        return 1
+    }
+    let lo: u64 = 1
+    for _ in 0..64 {
+        let span: u64 = hi - lo
+        if span == 1 {
+            break
+        }
+        let mid: u64 = lo + span / 2
+        if is_isolated_liquidatable_at(pos, spec, mid)? {
+            hi = mid
+        } else {
+            lo = mid
+        }
+    }
+    hi
+}
+
+/// Computes the exact discrete multi-tier isolated liquidation price across all continuous
+/// risk tiers of `spec` (clamping notionals above the top tier to the top tier):
+/// - Long:  highest `price >= 1` where discrete `equity(price) <= mm(price)` (`0` if always solvent)
+/// - Short: lowest `price >= 1` where discrete `equity(price) <= mm(price)`
 ///
-/// Long liquidation prices round **up (`ceil`)** and Short liquidation prices round **down (`floor`)**
-/// so triggers fire slightly earlier, never late, and automatically account for tier transitions.
+/// Guarantees exact parity with [`evaluate_isolated_position`] under discrete integer
+/// `floor`/`ceil` rounding and ignores overflowing non-minimal higher-tier short candidates.
 pub fn isolated_liquidation_price(pos: Position, spec: MarketSpec) -> u64 fails { Error } {
     if pos.mode != MarginMode.Isolated {
         fail Error.NotIsolatedPosition
@@ -208,44 +375,19 @@ pub fn isolated_liquidation_price(pos: Position, spec: MarketSpec) -> u64 fails 
 }
 
 priv fn isolated_liquidation_price_validated(pos: Position, spec: MarketSpec) -> u64 fails { Error } {
-    let qe: Wide128 = mul_u64_wide(pos.qty, pos.entry_price)
+    let _ = u64_to_i64_checked(pos.isolated_collateral)?
     match pos.side {
-        PositionSide.Long => {
-            let best: u64 = 0
-            for i in 0..spec.tiers.len() {
-                let tier: MarginTier = spec.tiers[i]
-                let c_plus_a: u64 = pos.isolated_collateral.checked_add(tier.maintenance_amount) catch { _ => fail Error.Overflow }
-                let s_ca: Wide128 = mul_u64_wide(QTY_SCALE, c_plus_a)
-                if sub_wide128(qe, s_ca) is .Some(diff) {
-                    let num: Wide192 = mul_wide128_by_u64(diff, BPS_SCALE)
-                    let denom: Wide128 = mul_u64_wide(pos.qty, BPS_SCALE - tier.mm_bps.to_u64())
-                    let cand: u64 = div_round_u192_by_u128(num, denom, true)?
-                    best = std.num.max(best, cand)
-                }
-            }
-            best
-        }
-        PositionSide.Short => {
-            let best: u64 = std.u64.MAX
-            for i in 0..spec.tiers.len() {
-                let tier: MarginTier = spec.tiers[i]
-                let c_plus_a: u64 = pos.isolated_collateral.checked_add(tier.maintenance_amount) catch { _ => fail Error.Overflow }
-                let s_ca: Wide128 = mul_u64_wide(QTY_SCALE, c_plus_a)
-                let sum: Wide128 = add_wide128(qe, s_ca)?
-                let num: Wide192 = mul_wide128_by_u64(sum, BPS_SCALE)
-                let denom: Wide128 = mul_u64_wide(pos.qty, BPS_SCALE + tier.mm_bps.to_u64())
-                let cand: u64 = div_round_u192_by_u128(num, denom, false)?
-                best = std.num.min(best, cand)
-            }
-            best
-        }
+        PositionSide.Long => isolated_liquidation_price_long_validated(pos, spec)?
+        PositionSide.Short => isolated_liquidation_price_short_validated(pos, spec)?
     }
 }
 
 /// Evaluates an isolated-margin position against `spec` at `mark_price`.
 ///
+/// Clamps notionals above the highest tier's `max_notional` to the top tier so existing
+/// positions that move past the top bracket on adverse price swings remain liquidatable.
 /// Fails if `pos` is not `MarginMode.Isolated`, has zero quantity or price, targets a different
-/// `market_id`, `spec` is invalid, or current notional exceeds the highest tier's `max_notional`.
+/// `market_id`, or `spec` is invalid.
 pub fn evaluate_isolated_position(
     pos: Position,
     spec: MarketSpec,
@@ -264,7 +406,7 @@ pub fn evaluate_isolated_position(
     validate_market_spec(spec)?
 
     let notional: u64 = position_notional(pos.qty, mark_price)?
-    let tier: MarginTier = select_tier_unchecked(spec, notional)?
+    let tier: MarginTier = select_tier_clamped_unchecked(spec, notional)
     let im: u64 = mul_div_ceil_u64(notional, tier.im_bps.to_u64(), BPS_SCALE)?
     let mm_raw: u64 = mul_div_ceil_u64(notional, tier.mm_bps.to_u64(), BPS_SCALE)?
     let mm: u64 = mm_raw - tier.maintenance_amount
@@ -276,9 +418,7 @@ pub fn evaluate_isolated_position(
     let liquidation_price: u64 = isolated_liquidation_price_validated(pos, spec)?
     let margin_ratio_bps: u64 = compute_margin_ratio_bps(equity, mm)
 
-    let mm_i64: i64 = u64_to_i64_checked(mm)?
-    let liq_by_margin: bool = equity <= mm_i64
-    let liq_by_price: bool = match pos.side {
+    let is_liquidatable: bool = match pos.side {
         PositionSide.Long => mark_price <= liquidation_price
         PositionSide.Short => mark_price >= liquidation_price
     }
@@ -292,29 +432,29 @@ pub fn evaluate_isolated_position(
         margin_ratio_bps,
         bankruptcy_price,
         liquidation_price,
-        is_liquidatable: liq_by_margin || liq_by_price,
+        is_liquidatable,
     }
 }
 
-/// Evaluates a cross-margin portfolio across all markets.
-///
-/// - Validates all `specs` and rejects mismatched `specs`/`mark_prices` lengths, duplicate
-///   `market_id`s, or zero mark prices.
-/// - Includes only `MarginMode.Cross` positions (isolated positions remain ring-fenced).
-/// - Computes `total_equity = wallet_balance + sum(cross unrealized_pnl)` with checked signed
-///   arithmetic, `available_balance = max(0, total_equity - total_initial_margin)`, and
-///   deterministic [`AccountHealth`] classification (`Bankrupt` > `Liquidatable` >
-///   `InitialMarginBreach` > `Healthy`).
-pub fn evaluate_cross_account(
+priv struct CrossPortfolioState {
+    summary: CrossAccountSummary
+    market_index: Map<u32, u64>
+    long_qtys: Vec<u64>
+    short_qtys: Vec<u64>
+}
+
+priv fn evaluate_cross_state(
     wallet_balance: i64,
     positions: [Position],
     specs: [MarketSpec],
     mark_prices: [u64],
-) -> CrossAccountSummary fails { Error } {
+) -> CrossPortfolioState fails { Error } {
     if specs.len() != mark_prices.len() {
         fail Error.MismatchedLengths
     }
     let market_index: Map<u32, u64> = Map.new()
+    let long_qtys: Vec<u64> = Vec.with_capacity(specs.len())
+    let short_qtys: Vec<u64> = Vec.with_capacity(specs.len())
     for i in 0..specs.len() {
         validate_market_spec(specs[i])?
         if mark_prices[i] == 0 {
@@ -325,13 +465,11 @@ pub fn evaluate_cross_account(
             fail Error.DuplicateMarket
         }
         market_index.insert(mid, i)
+        long_qtys.push(0)
+        short_qtys.push(0)
     }
 
-    let total_notional: u64 = 0
     let total_upnl: i64 = 0i64
-    let total_im: u64 = 0
-    let total_mm: u64 = 0
-
     for i in 0..positions.len() {
         let pos: Position = positions[i]
         if pos.mode != MarginMode.Cross {
@@ -344,16 +482,37 @@ pub fn evaluate_cross_account(
             continue
         }
         let mark_price: u64 = mark_prices[spec_idx]
-        let spec: MarketSpec = specs[spec_idx]
-        let notional: u64 = position_notional(pos.qty, mark_price)?
-        let tier: MarginTier = select_tier_unchecked(spec, notional)?
+        let upnl: i64 = unrealized_pnl(pos, mark_price)?
+        total_upnl = total_upnl.checked_add(upnl) catch { _ => fail Error.Overflow }
+        match pos.side {
+            PositionSide.Long => {
+                long_qtys[spec_idx] = long_qtys[spec_idx].checked_add(pos.qty) catch { _ => fail Error.Overflow }
+            }
+            PositionSide.Short => {
+                short_qtys[spec_idx] = short_qtys[spec_idx].checked_add(pos.qty) catch { _ => fail Error.Overflow }
+            }
+        }
+    }
+
+    let total_notional: u64 = 0
+    let total_im: u64 = 0
+    let total_mm: u64 = 0
+    for m in 0..specs.len() {
+        let lq: u64 = long_qtys[m]
+        let sq: u64 = short_qtys[m]
+        let net_qty: u64 = if lq >= sq { lq - sq } else { sq - lq }
+        if net_qty == 0 {
+            continue
+        }
+        let spec: MarketSpec = specs[m]
+        let mark_price: u64 = mark_prices[m]
+        let notional: u64 = position_notional(net_qty, mark_price)?
+        let tier: MarginTier = select_tier_clamped_unchecked(spec, notional)
         let im: u64 = mul_div_ceil_u64(notional, tier.im_bps.to_u64(), BPS_SCALE)?
         let mm_raw: u64 = mul_div_ceil_u64(notional, tier.mm_bps.to_u64(), BPS_SCALE)?
         let mm: u64 = mm_raw - tier.maintenance_amount
-        let upnl: i64 = unrealized_pnl(pos, mark_price)?
 
         total_notional = total_notional.checked_add(notional) catch { _ => fail Error.Overflow }
-        total_upnl = total_upnl.checked_add(upnl) catch { _ => fail Error.Overflow }
         total_im = total_im.checked_add(im) catch { _ => fail Error.Overflow }
         total_mm = total_mm.checked_add(mm) catch { _ => fail Error.Overflow }
     }
@@ -382,45 +541,121 @@ pub fn evaluate_cross_account(
         }
     }
 
-    CrossAccountSummary {
-        wallet_balance,
-        total_notional,
-        total_unrealized_pnl: total_upnl,
-        total_equity,
-        total_initial_margin: total_im,
-        total_maintenance_margin: total_mm,
-        available_balance,
-        margin_ratio_bps,
-        health_status,
+    CrossPortfolioState {
+        summary: CrossAccountSummary {
+            wallet_balance,
+            total_notional,
+            total_unrealized_pnl: total_upnl,
+            total_equity,
+            total_initial_margin: total_im,
+            total_maintenance_margin: total_mm,
+            available_balance,
+            margin_ratio_bps,
+            health_status,
+        },
+        market_index,
+        long_qtys,
+        short_qtys,
     }
 }
 
-/// Performs a conservative pre-trade cross-margin sufficiency check for opening `order` on `spec`.
+/// Evaluates a cross-margin portfolio across all markets.
 ///
-/// Requires `account.health_status == AccountHealth.Healthy` and
-/// `account.available_balance >= initial_margin(order_notional) + ceil(order_notional * fee_bps / 10_000)`.
+/// - Validates all `specs` and rejects mismatched `specs`/`mark_prices` lengths, duplicate
+///   `market_id`s, or zero mark prices.
+/// - Includes only `MarginMode.Cross` positions (isolated positions remain ring-fenced) and
+///   aggregates same-market cross exposure before tiered margin evaluation, clamping notionals
+///   above the highest tier to the top tier so over-limit accounts remain liquidatable.
+/// - Computes `total_equity = wallet_balance + sum(cross unrealized_pnl)` with checked signed
+///   arithmetic, `available_balance = max(0, total_equity - total_initial_margin)`, and
+///   deterministic [`AccountHealth`] classification (`Bankrupt` > `Liquidatable` >
+///   `InitialMarginBreach` > `Healthy`).
+pub fn evaluate_cross_account(
+    wallet_balance: i64,
+    positions: [Position],
+    specs: [MarketSpec],
+    mark_prices: [u64],
+) -> CrossAccountSummary fails { Error } {
+    let state: CrossPortfolioState = evaluate_cross_state(wallet_balance, positions, specs, mark_prices)?
+    state.summary
+}
+
+/// Performs a conservative, tier-splitting-resistant pre-trade cross-margin sufficiency check
+/// for opening `order` against the account's live cross-margin portfolio.
+///
+/// - Aggregates existing same-market cross exposure with `order` (adding same-side quantity,
+///   netting opposite-side quantity).
+/// - Enforces the strict top-tier `max_notional` ceiling on the resulting combined position
+///   whenever the order opens, increases, or flips into new exposure.
+/// - Computes incremental initial margin `max(0, IM(resulting_notional) - IM(existing_notional))`
+///   plus estimated fee (conservatively priced at `max(mark_price, order.limit_price)`) and
+///   requires `health_status == AccountHealth.Healthy` and
+///   `available_balance >= incremental_im + estimated_fee`.
 pub fn can_open_order(
-    account: CrossAccountSummary,
+    wallet_balance: i64,
+    positions: [Position],
+    specs: [MarketSpec],
+    mark_prices: [u64],
     order: OrderRequest,
-    spec: MarketSpec,
 ) -> OrderMarginCheck fails { Error } {
-    validate_market_spec(spec)?
-    if order.market_id != spec.market_id {
-        fail Error.MarketNotFound
-    }
     if order.qty == 0 {
         fail Error.ZeroQuantity
     }
     if order.limit_price == 0 {
         fail Error.InvalidPrice
     }
+    let state: CrossPortfolioState = evaluate_cross_state(wallet_balance, positions, specs, mark_prices)?
+    let .Some(spec_idx) = state.market_index.lookup(order.market_id) else {
+        fail Error.MarketNotFound
+    }
+    let spec: MarketSpec = specs[spec_idx]
+    let mark_price: u64 = mark_prices[spec_idx]
+    let lq: u64 = state.long_qtys[spec_idx]
+    let sq: u64 = state.short_qtys[spec_idx]
+
+    let existing_is_long: bool = lq >= sq
+    let existing_qty: u64 = if existing_is_long { lq - sq } else { sq - lq }
+    let existing_im: u64 = if existing_qty == 0 {
+        0
+    } else {
+        let existing_notional: u64 = position_notional(existing_qty, mark_price)?
+        let existing_tier: MarginTier = select_tier_clamped_unchecked(spec, existing_notional)
+        mul_div_ceil_u64(existing_notional, existing_tier.im_bps.to_u64(), BPS_SCALE)?
+    }
 
     let order_notional: u64 = position_notional(order.qty, order.limit_price)?
-    let tier: MarginTier = select_tier_unchecked(spec, order_notional)?
-    let required_im: u64 = mul_div_ceil_u64(order_notional, tier.im_bps.to_u64(), BPS_SCALE)?
-    let estimated_fee: u64 = mul_div_ceil_u64(order_notional, spec.fee_bps.to_u64(), BPS_SCALE)?
+    let ref_price: u64 = std.num.max(mark_price, order.limit_price)
+    let matches_existing: bool = if existing_is_long {
+        order.side == PositionSide.Long
+    } else {
+        order.side == PositionSide.Short
+    }
+    let same_side: bool = existing_qty == 0 || matches_existing
+
+    let resulting_im: u64 = if same_side {
+        let combined_qty: u64 = existing_qty.checked_add(order.qty) catch { _ => fail Error.Overflow }
+        let resulting_notional: u64 = position_notional(combined_qty, ref_price)?
+        let resulting_tier: MarginTier = select_tier_unchecked(spec, resulting_notional)?
+        mul_div_ceil_u64(resulting_notional, resulting_tier.im_bps.to_u64(), BPS_SCALE)?
+    } else if order.qty <= existing_qty {
+        0
+    } else {
+        let flip_qty: u64 = order.qty - existing_qty
+        let resulting_notional: u64 = position_notional(flip_qty, ref_price)?
+        let resulting_tier: MarginTier = select_tier_unchecked(spec, resulting_notional)?
+        mul_div_ceil_u64(resulting_notional, resulting_tier.im_bps.to_u64(), BPS_SCALE)?
+    }
+
+    let required_im: u64 = if resulting_im > existing_im {
+        resulting_im - existing_im
+    } else {
+        0
+    }
+    let fee_notional: u64 = position_notional(order.qty, ref_price)?
+    let estimated_fee: u64 = mul_div_ceil_u64(fee_notional, spec.fee_bps.to_u64(), BPS_SCALE)?
     let total_required: u64 = required_im.checked_add(estimated_fee) catch { _ => fail Error.Overflow }
 
+    let account: CrossAccountSummary = state.summary
     let has_balance: bool = account.available_balance >= total_required
     let allowed: bool = account.health_status == AccountHealth.Healthy && has_balance
     let shortfall: u64 = if has_balance {

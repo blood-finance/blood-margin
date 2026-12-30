@@ -54,13 +54,10 @@ pub fn bench_evaluate_cross_10_positions(mut b: std.perf.Bencher) -> u64 {
 
     let acc: u64 = 0
     while b.step() {
-        let res: Result<CrossAccountSummary, Error> = try evaluate_cross_account(25_000_000_000i64, positions, specs, marks)
-        if res is .Ok(summary) {
-            let chk_res: Result<OrderMarginCheck, Error> = try can_open_order(summary, order, specs[0])
-            if chk_res is .Ok(chk) {
-                if chk.allowed {
-                    acc += summary.available_balance
-                }
+        let chk_res: Result<OrderMarginCheck, Error> = try can_open_order(25_000_000_000i64, positions, specs, marks, order)
+        if chk_res is .Ok(chk) {
+            if chk.allowed {
+                acc += chk.available_balance
             }
         }
     }
