@@ -1,0 +1,441 @@
+namespace blood_margin
+
+/// Margin accounting mode for a perpetual futures or spot margin position.
+@derive(Copy, Eq, Hash, Show)
+pub enum MarginMode {
+    Isolated
+    Cross
+}
+
+/// Directional exposure of a position or order.
+@derive(Copy, Eq, Hash, Show)
+pub enum PositionSide {
+    Long
+    Short
+}
+
+/// Open perpetual futures or margin position.
+///
+/// All monetary fields (`entry_price`, `isolated_collateral`, `realized_pnl`) are scaled by
+/// `PRICE_SCALE` (`10^6` quote micro-units); `qty` is scaled by `QTY_SCALE` (`10^6` base units).
+/// `realized_pnl` records cumulative settled PnL already reflected in `isolated_collateral` (for
+/// isolated positions) or `wallet_balance` (for cross accounts).
+@derive(Copy, Eq, Hash, Show)
+pub struct Position {
+    pub market_id: u32
+    pub side: PositionSide
+    pub mode: MarginMode
+    pub qty: u64
+    pub entry_price: u64
+    pub isolated_collateral: u64
+    pub realized_pnl: i64
+}
+
+/// Complete risk evaluation of a single isolated-margin position at `mark_price`.
+@derive(Eq, Hash, Show)
+pub struct IsolatedMetrics {
+    pub notional: u64
+    pub unrealized_pnl: i64
+    pub equity: i64
+    pub initial_margin: u64
+    pub maintenance_margin: u64
+    pub margin_ratio_bps: u64
+    pub bankruptcy_price: u64
+    pub liquidation_price: u64
+    pub is_liquidatable: bool
+}
+
+/// Portfolio-level health classification for a cross-margin account.
+@derive(Copy, Eq, Hash, Show)
+pub enum AccountHealth {
+    Healthy
+    InitialMarginBreach
+    Liquidatable
+    Bankrupt
+}
+
+/// Portfolio-level risk summary for a cross-margin account across all markets.
+@derive(Eq, Hash, Show)
+pub struct CrossAccountSummary {
+    pub wallet_balance: i64
+    pub total_notional: u64
+    pub total_unrealized_pnl: i64
+    pub total_equity: i64
+    pub total_initial_margin: u64
+    pub total_maintenance_margin: u64
+    pub available_balance: u64
+    pub margin_ratio_bps: u64
+    pub health_status: AccountHealth
+}
+
+/// Pre-trade order specification checked by [`can_open_order`].
+@derive(Copy, Eq, Hash, Show)
+pub struct OrderRequest {
+    pub market_id: u32
+    pub side: PositionSide
+    pub qty: u64
+    pub limit_price: u64
+}
+
+/// Result of a pre-trade cross-margin sufficiency check.
+@derive(Copy, Eq, Hash, Show)
+pub struct OrderMarginCheck {
+    pub allowed: bool
+    pub order_notional: u64
+    pub required_initial_margin: u64
+    pub estimated_fee: u64
+    pub total_required: u64
+    pub available_balance: u64
+    pub shortfall: u64
+}
+
+/// Computes exact signed unrealized PnL for `pos` at `mark_price` using conservative directional
+/// rounding (`floor` / toward `-infinity`: gains round down, losses round away from zero).
+///
+/// - Long:  `floor((mark_price - entry_price) * qty / QTY_SCALE)`
+/// - Short: `floor((entry_price - mark_price) * qty / QTY_SCALE)`
+pub fn unrealized_pnl(pos: Position, mark_price: u64) -> i64 fails { Error } {
+    if pos.entry_price == 0 || mark_price == 0 {
+        fail Error.InvalidPrice
+    }
+    let is_neg: bool = false
+    let abs_diff: u64 = 0
+    match pos.side {
+        PositionSide.Long => {
+            if mark_price >= pos.entry_price {
+                abs_diff = mark_price - pos.entry_price
+            } else {
+                is_neg = true
+                abs_diff = pos.entry_price - mark_price
+            }
+        }
+        PositionSide.Short => {
+            if pos.entry_price >= mark_price {
+                abs_diff = pos.entry_price - mark_price
+            } else {
+                is_neg = true
+                abs_diff = mark_price - pos.entry_price
+            }
+        }
+    }
+    let (q, r) = div_rem_u128_by_u64(mul_u64_wide(abs_diff, pos.qty), QTY_SCALE)?
+    let mag: u64 = if is_neg && r > 0 {
+        q.checked_add(1) catch { _ => fail Error.Overflow }
+    } else {
+        q
+    }
+    signed_from_magnitude(is_neg, mag)?
+}
+
+/// Computes the conservative margin ratio `ceil(maintenance_margin * 10_000 / equity)`,
+/// returning `0` when `maintenance_margin == 0` and saturating to `u64.MAX` when `equity <= 0`
+/// or the ratio exceeds `u64.MAX`.
+priv fn compute_margin_ratio_bps(equity: i64, mm: u64) -> u64 {
+    if mm == 0 {
+        return 0
+    }
+    if equity < 0i64 {
+        return std.u64.MAX
+    }
+    let ratio_res: Result<u64, Error> = try mul_div_ceil_u64(mm, BPS_SCALE, equity.to_u64())
+    match ratio_res {
+        .Ok(v) => v
+        .Err(_) => std.u64.MAX
+    }
+}
+
+priv fn isolated_bankruptcy_price_validated(pos: Position) -> u64 fails { Error } {
+    let qe: Wide128 = mul_u64_wide(pos.qty, pos.entry_price)
+    let sc: Wide128 = mul_u64_wide(QTY_SCALE, pos.isolated_collateral)
+    match pos.side {
+        PositionSide.Long => {
+            let .Some(diff) = sub_wide128(qe, sc) else {
+                return 0
+            }
+            let (q, r) = div_rem_u128_by_u64(diff, pos.qty)?
+            if r > 0 {
+                q.checked_add(1) catch { _ => fail Error.Overflow }
+            } else {
+                q
+            }
+        }
+        PositionSide.Short => {
+            let sum: Wide128 = add_wide128(qe, sc)?
+            let (q, _) = div_rem_u128_by_u64(sum, pos.qty)?
+            q
+        }
+    }
+}
+
+/// Computes the conservative isolated bankruptcy price (`equity == 0`):
+/// - Long:  `ceil((qty * entry_price - QTY_SCALE * collateral) / qty)` (or `0` if fully collateralized)
+/// - Short: `floor((qty * entry_price + QTY_SCALE * collateral) / qty)`
+pub fn isolated_bankruptcy_price(pos: Position) -> u64 fails { Error } {
+    if pos.mode != MarginMode.Isolated {
+        fail Error.NotIsolatedPosition
+    }
+    if pos.qty == 0 {
+        fail Error.ZeroQuantity
+    }
+    if pos.entry_price == 0 {
+        fail Error.InvalidPrice
+    }
+    isolated_bankruptcy_price_validated(pos)?
+}
+
+/// Computes the exact conservative multi-tier isolated liquidation price across all continuous
+/// risk tiers of `spec` using exact 192-by-128 integer arithmetic:
+/// - Long:  `max_i ceil(BPS_SCALE * (Q * E - QTY_SCALE * (C + A_i)) / (Q * (BPS_SCALE - mm_bps_i)))`
+/// - Short: `min_i floor(BPS_SCALE * (Q * E + QTY_SCALE * (C + A_i)) / (Q * (BPS_SCALE + mm_bps_i)))`
+///
+/// Long liquidation prices round **up (`ceil`)** and Short liquidation prices round **down (`floor`)**
+/// so triggers fire slightly earlier, never late, and automatically account for tier transitions.
+pub fn isolated_liquidation_price(pos: Position, spec: MarketSpec) -> u64 fails { Error } {
+    if pos.mode != MarginMode.Isolated {
+        fail Error.NotIsolatedPosition
+    }
+    if pos.qty == 0 {
+        fail Error.ZeroQuantity
+    }
+    if pos.entry_price == 0 {
+        fail Error.InvalidPrice
+    }
+    if pos.market_id != spec.market_id {
+        fail Error.MarketNotFound
+    }
+    validate_market_spec(spec)?
+    isolated_liquidation_price_validated(pos, spec)?
+}
+
+priv fn isolated_liquidation_price_validated(pos: Position, spec: MarketSpec) -> u64 fails { Error } {
+    let qe: Wide128 = mul_u64_wide(pos.qty, pos.entry_price)
+    match pos.side {
+        PositionSide.Long => {
+            let best: u64 = 0
+            for i in 0..spec.tiers.len() {
+                let tier: MarginTier = spec.tiers[i]
+                let c_plus_a: u64 = pos.isolated_collateral.checked_add(tier.maintenance_amount) catch { _ => fail Error.Overflow }
+                let s_ca: Wide128 = mul_u64_wide(QTY_SCALE, c_plus_a)
+                if sub_wide128(qe, s_ca) is .Some(diff) {
+                    let num: Wide192 = mul_wide128_by_u64(diff, BPS_SCALE)
+                    let denom: Wide128 = mul_u64_wide(pos.qty, BPS_SCALE - tier.mm_bps.to_u64())
+                    let cand: u64 = div_round_u192_by_u128(num, denom, true)?
+                    best = std.num.max(best, cand)
+                }
+            }
+            best
+        }
+        PositionSide.Short => {
+            let best: u64 = std.u64.MAX
+            for i in 0..spec.tiers.len() {
+                let tier: MarginTier = spec.tiers[i]
+                let c_plus_a: u64 = pos.isolated_collateral.checked_add(tier.maintenance_amount) catch { _ => fail Error.Overflow }
+                let s_ca: Wide128 = mul_u64_wide(QTY_SCALE, c_plus_a)
+                let sum: Wide128 = add_wide128(qe, s_ca)?
+                let num: Wide192 = mul_wide128_by_u64(sum, BPS_SCALE)
+                let denom: Wide128 = mul_u64_wide(pos.qty, BPS_SCALE + tier.mm_bps.to_u64())
+                let cand: u64 = div_round_u192_by_u128(num, denom, false)?
+                best = std.num.min(best, cand)
+            }
+            best
+        }
+    }
+}
+
+/// Evaluates an isolated-margin position against `spec` at `mark_price`.
+///
+/// Fails if `pos` is not `MarginMode.Isolated`, has zero quantity or price, targets a different
+/// `market_id`, `spec` is invalid, or current notional exceeds the highest tier's `max_notional`.
+pub fn evaluate_isolated_position(
+    pos: Position,
+    spec: MarketSpec,
+    mark_price: u64,
+) -> IsolatedMetrics fails { Error } {
+    if pos.mode != MarginMode.Isolated {
+        fail Error.NotIsolatedPosition
+    }
+    if pos.qty == 0 {
+        fail Error.ZeroQuantity
+    }
+    if pos.market_id != spec.market_id {
+        fail Error.MarketNotFound
+    }
+    let upnl: i64 = unrealized_pnl(pos, mark_price)?
+    validate_market_spec(spec)?
+
+    let notional: u64 = position_notional(pos.qty, mark_price)?
+    let tier: MarginTier = select_tier_unchecked(spec, notional)?
+    let im: u64 = mul_div_ceil_u64(notional, tier.im_bps.to_u64(), BPS_SCALE)?
+    let mm_raw: u64 = mul_div_ceil_u64(notional, tier.mm_bps.to_u64(), BPS_SCALE)?
+    let mm: u64 = mm_raw - tier.maintenance_amount
+
+    let collat_i64: i64 = u64_to_i64_checked(pos.isolated_collateral)?
+    let equity: i64 = collat_i64.checked_add(upnl) catch { _ => fail Error.Overflow }
+
+    let bankruptcy_price: u64 = isolated_bankruptcy_price_validated(pos)?
+    let liquidation_price: u64 = isolated_liquidation_price_validated(pos, spec)?
+    let margin_ratio_bps: u64 = compute_margin_ratio_bps(equity, mm)
+
+    let mm_i64: i64 = u64_to_i64_checked(mm)?
+    let liq_by_margin: bool = equity <= mm_i64
+    let liq_by_price: bool = match pos.side {
+        PositionSide.Long => mark_price <= liquidation_price
+        PositionSide.Short => mark_price >= liquidation_price
+    }
+
+    IsolatedMetrics {
+        notional,
+        unrealized_pnl: upnl,
+        equity,
+        initial_margin: im,
+        maintenance_margin: mm,
+        margin_ratio_bps,
+        bankruptcy_price,
+        liquidation_price,
+        is_liquidatable: liq_by_margin || liq_by_price,
+    }
+}
+
+/// Evaluates a cross-margin portfolio across all markets.
+///
+/// - Validates all `specs` and rejects mismatched `specs`/`mark_prices` lengths, duplicate
+///   `market_id`s, or zero mark prices.
+/// - Includes only `MarginMode.Cross` positions (isolated positions remain ring-fenced).
+/// - Computes `total_equity = wallet_balance + sum(cross unrealized_pnl)` with checked signed
+///   arithmetic, `available_balance = max(0, total_equity - total_initial_margin)`, and
+///   deterministic [`AccountHealth`] classification (`Bankrupt` > `Liquidatable` >
+///   `InitialMarginBreach` > `Healthy`).
+pub fn evaluate_cross_account(
+    wallet_balance: i64,
+    positions: [Position],
+    specs: [MarketSpec],
+    mark_prices: [u64],
+) -> CrossAccountSummary fails { Error } {
+    if specs.len() != mark_prices.len() {
+        fail Error.MismatchedLengths
+    }
+    let market_index: Map<u32, u64> = Map.new()
+    for i in 0..specs.len() {
+        validate_market_spec(specs[i])?
+        if mark_prices[i] == 0 {
+            fail Error.InvalidPrice
+        }
+        let mid: u32 = specs[i].market_id
+        if market_index.lookup(mid) is .Some(_) {
+            fail Error.DuplicateMarket
+        }
+        market_index.insert(mid, i)
+    }
+
+    let total_notional: u64 = 0
+    let total_upnl: i64 = 0i64
+    let total_im: u64 = 0
+    let total_mm: u64 = 0
+
+    for i in 0..positions.len() {
+        let pos: Position = positions[i]
+        if pos.mode != MarginMode.Cross {
+            continue
+        }
+        let .Some(spec_idx) = market_index.lookup(pos.market_id) else {
+            fail Error.MarketNotFound
+        }
+        if pos.qty == 0 {
+            continue
+        }
+        let mark_price: u64 = mark_prices[spec_idx]
+        let spec: MarketSpec = specs[spec_idx]
+        let notional: u64 = position_notional(pos.qty, mark_price)?
+        let tier: MarginTier = select_tier_unchecked(spec, notional)?
+        let im: u64 = mul_div_ceil_u64(notional, tier.im_bps.to_u64(), BPS_SCALE)?
+        let mm_raw: u64 = mul_div_ceil_u64(notional, tier.mm_bps.to_u64(), BPS_SCALE)?
+        let mm: u64 = mm_raw - tier.maintenance_amount
+        let upnl: i64 = unrealized_pnl(pos, mark_price)?
+
+        total_notional = total_notional.checked_add(notional) catch { _ => fail Error.Overflow }
+        total_upnl = total_upnl.checked_add(upnl) catch { _ => fail Error.Overflow }
+        total_im = total_im.checked_add(im) catch { _ => fail Error.Overflow }
+        total_mm = total_mm.checked_add(mm) catch { _ => fail Error.Overflow }
+    }
+
+    let total_equity: i64 = wallet_balance.checked_add(total_upnl) catch { _ => fail Error.Overflow }
+    let margin_ratio_bps: u64 = compute_margin_ratio_bps(total_equity, total_mm)
+
+    let health_status: AccountHealth = if total_equity < 0i64 || (total_equity == 0i64 && total_mm > 0) {
+        AccountHealth.Bankrupt
+    } else if total_mm > 0 && total_equity.to_u64() <= total_mm {
+        AccountHealth.Liquidatable
+    } else if total_equity.to_u64() < total_im {
+        AccountHealth.InitialMarginBreach
+    } else {
+        AccountHealth.Healthy
+    }
+
+    let available_balance: u64 = if total_equity < 0i64 {
+        0
+    } else {
+        let eq_u64: u64 = total_equity.to_u64()
+        if eq_u64 < total_im {
+            0
+        } else {
+            eq_u64 - total_im
+        }
+    }
+
+    CrossAccountSummary {
+        wallet_balance,
+        total_notional,
+        total_unrealized_pnl: total_upnl,
+        total_equity,
+        total_initial_margin: total_im,
+        total_maintenance_margin: total_mm,
+        available_balance,
+        margin_ratio_bps,
+        health_status,
+    }
+}
+
+/// Performs a conservative pre-trade cross-margin sufficiency check for opening `order` on `spec`.
+///
+/// Requires `account.health_status == AccountHealth.Healthy` and
+/// `account.available_balance >= initial_margin(order_notional) + ceil(order_notional * fee_bps / 10_000)`.
+pub fn can_open_order(
+    account: CrossAccountSummary,
+    order: OrderRequest,
+    spec: MarketSpec,
+) -> OrderMarginCheck fails { Error } {
+    validate_market_spec(spec)?
+    if order.market_id != spec.market_id {
+        fail Error.MarketNotFound
+    }
+    if order.qty == 0 {
+        fail Error.ZeroQuantity
+    }
+    if order.limit_price == 0 {
+        fail Error.InvalidPrice
+    }
+
+    let order_notional: u64 = position_notional(order.qty, order.limit_price)?
+    let tier: MarginTier = select_tier_unchecked(spec, order_notional)?
+    let required_im: u64 = mul_div_ceil_u64(order_notional, tier.im_bps.to_u64(), BPS_SCALE)?
+    let estimated_fee: u64 = mul_div_ceil_u64(order_notional, spec.fee_bps.to_u64(), BPS_SCALE)?
+    let total_required: u64 = required_im.checked_add(estimated_fee) catch { _ => fail Error.Overflow }
+
+    let has_balance: bool = account.available_balance >= total_required
+    let allowed: bool = account.health_status == AccountHealth.Healthy && has_balance
+    let shortfall: u64 = if has_balance {
+        0
+    } else {
+        total_required - account.available_balance
+    }
+
+    OrderMarginCheck {
+        allowed,
+        order_notional,
+        required_initial_margin: required_im,
+        estimated_fee,
+        total_required,
+        available_balance: account.available_balance,
+        shortfall,
+    }
+}

@@ -1,0 +1,104 @@
+namespace blood_margin
+
+/// Benchmarks evaluating a 10-position multi-market cross-margin portfolio (across 5 markets
+/// with continuous 3-tier margin schedules) plus a pre-trade `can_open_order` check.
+pub fn bench_evaluate_cross_10_positions(mut b: std.perf.Bencher) -> u64 {
+    let specs_res: Result<Vec<MarketSpec>, Error> = try {
+        let out: Vec<MarketSpec> = Vec.with_capacity(5)
+        for m in 0..5 {
+            let tiers: Vec<MarginTier> = build_continuous_tiers([
+                TierInput { max_notional: 50_000_000_000, im_bps: 100u32, mm_bps: 40u32 },
+                TierInput { max_notional: 250_000_000_000, im_bps: 200u32, mm_bps: 50u32 },
+                TierInput { max_notional: 1_000_000_000_000, im_bps: 500u32, mm_bps: 100u32 },
+            ])?
+            out.push(MarketSpec {
+                market_id: (m + 1).to_u32(),
+                max_leverage: 100u32,
+                tiers,
+                fee_bps: 5u32,
+                tick_size: 10_000,
+            })
+        }
+        out
+    }
+    assert specs_res is .Ok(_)
+    let .Ok(specs) = specs_res else {
+        return 0
+    }
+
+    let marks: Vec<u64> = [
+        65_000_000_000,
+        3_400_000_000,
+        180_000_000,
+        45_000_000,
+        12_500_000,
+    ]
+    let positions: Vec<Position> = [
+        Position { market_id: 1u32, side: PositionSide.Long, mode: MarginMode.Cross, qty: 1_200_000, entry_price: 63_500_000_000, isolated_collateral: 0, realized_pnl: 0i64 },
+        Position { market_id: 1u32, side: PositionSide.Short, mode: MarginMode.Cross, qty: 400_000, entry_price: 64_800_000_000, isolated_collateral: 0, realized_pnl: 0i64 },
+        Position { market_id: 2u32, side: PositionSide.Long, mode: MarginMode.Cross, qty: 15_000_000, entry_price: 3_250_000_000, isolated_collateral: 0, realized_pnl: 0i64 },
+        Position { market_id: 2u32, side: PositionSide.Short, mode: MarginMode.Cross, qty: 8_000_000, entry_price: 3_300_000_000, isolated_collateral: 0, realized_pnl: 0i64 },
+        Position { market_id: 3u32, side: PositionSide.Long, mode: MarginMode.Cross, qty: 200_000_000, entry_price: 175_000_000, isolated_collateral: 0, realized_pnl: 0i64 },
+        Position { market_id: 3u32, side: PositionSide.Short, mode: MarginMode.Cross, qty: 100_000_000, entry_price: 185_000_000, isolated_collateral: 0, realized_pnl: 0i64 },
+        Position { market_id: 4u32, side: PositionSide.Long, mode: MarginMode.Cross, qty: 500_000_000, entry_price: 44_000_000, isolated_collateral: 0, realized_pnl: 0i64 },
+        Position { market_id: 4u32, side: PositionSide.Short, mode: MarginMode.Cross, qty: 250_000_000, entry_price: 46_000_000, isolated_collateral: 0, realized_pnl: 0i64 },
+        Position { market_id: 5u32, side: PositionSide.Long, mode: MarginMode.Cross, qty: 1_000_000_000, entry_price: 12_000_000, isolated_collateral: 0, realized_pnl: 0i64 },
+        Position { market_id: 5u32, side: PositionSide.Short, mode: MarginMode.Cross, qty: 500_000_000, entry_price: 13_000_000, isolated_collateral: 0, realized_pnl: 0i64 },
+    ]
+    let order: OrderRequest = OrderRequest {
+        market_id: 1u32,
+        side: PositionSide.Long,
+        qty: 500_000,
+        limit_price: 65_000_000_000,
+    }
+
+    let acc: u64 = 0
+    while b.step() {
+        let res: Result<CrossAccountSummary, Error> = try evaluate_cross_account(25_000_000_000i64, positions, specs, marks)
+        if res is .Ok(summary) {
+            let chk_res: Result<OrderMarginCheck, Error> = try can_open_order(summary, order, specs[0])
+            if chk_res is .Ok(chk) {
+                if chk.allowed {
+                    acc += summary.available_balance
+                }
+            }
+        }
+    }
+    acc.black_box()
+}
+
+/// Benchmarks zero-sum funding settlement across 100 balanced perpetual positions
+/// (50 Longs and 50 Shorts with exact 192-by-128 rounding and dust conservation).
+pub fn bench_settle_funding_100_positions(mut b: std.perf.Bencher) -> u64 {
+    let positions: Vec<Position> = Vec.with_capacity(100)
+    for i in 0..50 {
+        let qty: u64 = 250_000 + (i % 10) * 111_111
+        positions.push(Position {
+            market_id: 1u32,
+            side: PositionSide.Long,
+            mode: MarginMode.Cross,
+            qty,
+            entry_price: 64_000_000_000,
+            isolated_collateral: 0,
+            realized_pnl: 0i64,
+        })
+        positions.push(Position {
+            market_id: 1u32,
+            side: PositionSide.Short,
+            mode: MarginMode.Cross,
+            qty,
+            entry_price: 64_500_000_000,
+            isolated_collateral: 0,
+            realized_pnl: 0i64,
+        })
+    }
+
+    let acc: u64 = 0
+    while b.step() {
+        let res: Result<FundingSettlement, Error> = try settle_funding(positions, 65_123_456_789, 100_000i64)
+        if res is .Ok(settlement) {
+            acc += settlement.total_paid
+        }
+    }
+    acc.black_box()
+}

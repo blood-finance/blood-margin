@@ -1,0 +1,220 @@
+namespace blood_margin
+
+/// Fixed-point quote price & collateral scale: `10^6` (`$65,000.50` = `65_000_500_000`).
+pub const PRICE_SCALE: u64 = 1_000_000
+
+/// Fixed-point base quantity scale: `10^6` (`1.5 BTC` = `1_500_000`).
+pub const QTY_SCALE: u64 = 1_000_000
+
+/// Basis-point scale: `10_000` (`100 bps = 1%`, `10_000 bps = 100%`).
+pub const BPS_SCALE: u64 = 10_000
+
+/// Fixed-point funding rate scale: `10^9` (`+0.01%` = `+100_000`).
+pub const FUNDING_SCALE: u64 = 1_000_000_000
+
+priv const I64_MAX_U64: u64 = 9_223_372_036_854_775_807u64
+priv const I64_MIN_MAG: u64 = 9_223_372_036_854_775_808u64
+
+/// Typed recoverable errors for margin math, tier validation, portfolio evaluation, and settlement.
+@derive(Copy, Eq, Hash, Show)
+pub enum Error {
+    DivisionByZero
+    Overflow
+    InvalidMarketSpec
+    InvalidTier
+    InvalidPrice
+    MarketNotFound
+    DuplicateMarket
+    MismatchedLengths
+    ZeroQuantity
+    NotIsolatedPosition
+    MaxNotionalExceeded
+}
+
+/// Exact unsigned 128-bit integer represented as `hi * 2^64 + lo`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Wide128 {
+    pub hi: u64
+    pub lo: u64
+}
+
+/// Exact unsigned 192-bit integer represented as `hi * 2^128 + mid * 2^64 + lo`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Wide192 {
+    pub hi: u64
+    pub mid: u64
+    pub lo: u64
+}
+
+/// Exact widening multiplication `a * b -> Wide128` using `std.u64.mul_hi` and `wrapping_mul`.
+/// Never overflows and uses zero floating-point operations.
+pub fn mul_u64_wide(a: u64, b: u64) -> Wide128 {
+    Wide128 {
+        hi: std.u64.mul_hi(a, b),
+        lo: a.wrapping_mul(b),
+    }
+}
+
+/// Overflow-checked unsigned 128-bit addition `a + b`.
+pub fn add_wide128(a: Wide128, b: Wide128) -> Wide128 fails { Error } {
+    let lo: u64 = a.lo.wrapping_add(b.lo)
+    let carry: u64 = if lo < a.lo { 1 } else { 0 }
+    let hi1: u64 = a.hi.checked_add(b.hi) catch { _ => fail Error.Overflow }
+    let hi: u64 = hi1.checked_add(carry) catch { _ => fail Error.Overflow }
+    Wide128 { hi, lo }
+}
+
+/// Underflow-checked unsigned 128-bit subtraction `a - b`, returning `.None` when `a < b`.
+pub fn sub_wide128(a: Wide128, b: Wide128) -> Option<Wide128> {
+    if a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo) {
+        return .None
+    }
+    let borrow: u64 = if a.lo < b.lo { 1 } else { 0 }
+    let lo: u64 = a.lo.wrapping_sub(b.lo)
+    let hi: u64 = a.hi - b.hi - borrow
+    .Some(Wide128 { hi, lo })
+}
+
+/// Exact widening multiplication `Wide128 * u64 -> Wide192`. Never overflows.
+pub fn mul_wide128_by_u64(a: Wide128, b: u64) -> Wide192 {
+    let p0: Wide128 = mul_u64_wide(a.lo, b)
+    let p1: Wide128 = mul_u64_wide(a.hi, b)
+    let mid: u64 = p1.lo.wrapping_add(p0.hi)
+    let carry: u64 = if mid < p1.lo { 1 } else { 0 }
+    let hi: u64 = p1.hi + carry
+    Wide192 { hi, mid, lo: p0.lo }
+}
+
+/// Exact 128-by-64 unsigned division returning `(quotient, remainder)`.
+///
+/// Fails with `Error.DivisionByZero` if `divisor == 0`, or `Error.Overflow` if the exact
+/// quotient does not fit in `u64` (`value.hi >= divisor`).
+pub fn div_rem_u128_by_u64(value: Wide128, divisor: u64) -> (u64, u64) fails { Error } {
+    if divisor == 0 {
+        fail Error.DivisionByZero
+    }
+    if value.hi >= divisor {
+        fail Error.Overflow
+    }
+    let rem: u64 = value.hi
+    let quot: u64 = 0
+    for i in 0..64 {
+        let shift: u64 = 63 - i
+        let bit: u64 = (value.lo >> shift) & 1
+        let carry: bool = (rem >> 63) != 0
+        rem = ((rem & 0x7FFF_FFFF_FFFF_FFFFu64) << 1) | bit
+        if carry || rem >= divisor {
+            rem = rem.wrapping_sub(divisor)
+            quot |= 1u64 << shift
+        }
+    }
+    (quot, rem)
+}
+
+/// Exact 192-by-128 unsigned division returning a `u64` quotient rounded down (`round_up == false`)
+/// or up (`round_up == true`).
+///
+/// Fails with `Error.DivisionByZero` if `divisor == 0`, or `Error.Overflow` if the rounded
+/// quotient exceeds `u64.MAX`.
+pub fn div_round_u192_by_u128(value: Wide192, divisor: Wide128, round_up: bool) -> u64 fails { Error } {
+    if divisor.hi == 0 && divisor.lo == 0 {
+        fail Error.DivisionByZero
+    }
+    if value.hi > divisor.hi || (value.hi == divisor.hi && value.mid >= divisor.lo) {
+        fail Error.Overflow
+    }
+    let rem_hi: u64 = value.hi
+    let rem_lo: u64 = value.mid
+    let quot: u64 = 0
+    for i in 0..64 {
+        let shift: u64 = 63 - i
+        let bit: u64 = (value.lo >> shift) & 1
+        let carry: bool = (rem_hi >> 63) != 0
+        let mid_bit: u64 = (rem_lo >> 63) & 1
+        rem_hi = ((rem_hi & 0x7FFF_FFFF_FFFF_FFFFu64) << 1) | mid_bit
+        rem_lo = ((rem_lo & 0x7FFF_FFFF_FFFF_FFFFu64) << 1) | bit
+        let ge: bool = carry || rem_hi > divisor.hi || (rem_hi == divisor.hi && rem_lo >= divisor.lo)
+        if ge {
+            let borrow: u64 = if rem_lo < divisor.lo { 1 } else { 0 }
+            rem_lo = rem_lo.wrapping_sub(divisor.lo)
+            rem_hi = rem_hi.wrapping_sub(divisor.hi).wrapping_sub(borrow)
+            quot |= 1u64 << shift
+        }
+    }
+    let has_rem: bool = rem_hi != 0 || rem_lo != 0
+    if round_up && has_rem {
+        quot.checked_add(1) catch { _ => fail Error.Overflow }
+    } else {
+        quot
+    }
+}
+
+/// Exact widening `floor((a * b) / denom)` for `u64` operands with zero intermediate overflow.
+pub fn mul_div_floor_u64(a: u64, b: u64, denom: u64) -> u64 fails { Error } {
+    let (q, _) = div_rem_u128_by_u64(mul_u64_wide(a, b), denom)?
+    q
+}
+
+/// Exact widening `ceil((a * b) / denom)` for `u64` operands with zero intermediate overflow.
+pub fn mul_div_ceil_u64(a: u64, b: u64, denom: u64) -> u64 fails { Error } {
+    let (q, r) = div_rem_u128_by_u64(mul_u64_wide(a, b), denom)?
+    if r > 0 {
+        q.checked_add(1) catch { _ => fail Error.Overflow }
+    } else {
+        q
+    }
+}
+
+/// Converts a sign flag and unsigned magnitude into an exact `i64`, handling `i64.MIN` cleanly
+/// and failing with `Error.Overflow` if the value is out of range.
+pub fn signed_from_magnitude(is_neg: bool, mag: u64) -> i64 fails { Error } {
+    if !is_neg {
+        if mag > I64_MAX_U64 {
+            fail Error.Overflow
+        }
+        return mag.to_i64()
+    }
+    if mag > I64_MIN_MAG {
+        fail Error.Overflow
+    }
+    if mag == I64_MIN_MAG {
+        return std.i64.MIN
+    }
+    0i64 - mag.to_i64()
+}
+
+/// Checked conversion from `u64` to non-negative `i64`.
+pub fn u64_to_i64_checked(v: u64) -> i64 fails { Error } {
+    if v > I64_MAX_U64 {
+        fail Error.Overflow
+    }
+    v.to_i64()
+}
+
+/// Exact widening `trunc((a * b) / denom)` (rounding toward zero) for signed `i64` operands
+/// and positive unsigned `denom`.
+pub fn mul_div_toward_zero_i64(a: i64, b: i64, denom: u64) -> i64 fails { Error } {
+    let mag_a: u64 = a.unsigned_abs()
+    let mag_b: u64 = b.unsigned_abs()
+    let (q, _) = div_rem_u128_by_u64(mul_u64_wide(mag_a, mag_b), denom)?
+    let is_neg: bool = (a < 0i64) != (b < 0i64)
+    signed_from_magnitude(is_neg, q)?
+}
+
+/// Exact widening `floor((a * b) / denom)` (rounding toward `-infinity`) for signed `i64`
+/// operands and positive unsigned `denom`.
+///
+/// Positive results round down toward zero; negative non-exact results round away from zero
+/// (conservative exchange risk rounding for PnL and free collateral).
+pub fn mul_div_floor_i64(a: i64, b: i64, denom: u64) -> i64 fails { Error } {
+    let mag_a: u64 = a.unsigned_abs()
+    let mag_b: u64 = b.unsigned_abs()
+    let (q, r) = div_rem_u128_by_u64(mul_u64_wide(mag_a, mag_b), denom)?
+    let is_neg: bool = (a < 0i64) != (b < 0i64)
+    let mag: u64 = if is_neg && r > 0 {
+        q.checked_add(1) catch { _ => fail Error.Overflow }
+    } else {
+        q
+    }
+    signed_from_magnitude(is_neg, mag)?
+}

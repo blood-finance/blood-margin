@@ -1,0 +1,158 @@
+namespace blood_margin
+
+/// Input specification for constructing continuous tiered maintenance margin brackets
+/// via [`build_continuous_tiers`].
+@derive(Copy, Eq, Hash, Show)
+pub struct TierInput {
+    pub max_notional: u64
+    pub im_bps: u32
+    pub mm_bps: u32
+}
+
+/// Risk tier defining initial and continuous tiered maintenance margin rates up to `max_notional`.
+///
+/// Maintenance margin for notional `N` in this bracket is:
+/// `mm(N) = ceil(N * mm_bps / 10_000) - maintenance_amount`.
+@derive(Copy, Eq, Hash, Show)
+pub struct MarginTier {
+    pub max_notional: u64
+    pub im_bps: u32
+    pub mm_bps: u32
+    pub maintenance_amount: u64
+}
+
+/// Market risk specification for a perpetual futures or margin market.
+@derive(Eq, Hash, Show)
+pub struct MarketSpec {
+    pub market_id: u32
+    pub max_leverage: u32
+    pub tiers: Vec<MarginTier>
+    pub fee_bps: u32
+    pub tick_size: u64
+}
+
+/// Builds a strictly validated, continuous [`MarginTier`] schedule from ascending [`TierInput`]
+/// brackets, computing the exact `maintenance_amount` deduction at each tier boundary so
+/// `mm(N)` is continuous and monotonically non-decreasing across all tier transitions.
+pub fn build_continuous_tiers(inputs: [TierInput]) -> Vec<MarginTier> fails { Error } {
+    if inputs.is_empty() {
+        fail Error.InvalidTier
+    }
+    let out: Vec<MarginTier> = Vec.with_capacity(inputs.len())
+    let prev_max: u64 = 0
+    let prev_mm_at_max: u64 = 0
+    let prev_im_bps: u32 = 0u32
+    let prev_mm_bps: u32 = 0u32
+
+    for i in 0..inputs.len() {
+        let inp: TierInput = inputs[i]
+        if inp.max_notional == 0 || inp.mm_bps == 0u32 || inp.mm_bps >= inp.im_bps || inp.im_bps.to_u64() > BPS_SCALE {
+            fail Error.InvalidTier
+        }
+        let _ = mul_div_ceil_u64(inp.max_notional, inp.im_bps.to_u64(), BPS_SCALE)?
+        let maint_amt: u64 = if i == 0 {
+            0
+        } else {
+            if inp.max_notional <= prev_max || inp.mm_bps < prev_mm_bps || inp.im_bps < prev_im_bps {
+                fail Error.InvalidTier
+            }
+            let curr_raw_at_prev: u64 = mul_div_ceil_u64(prev_max, inp.mm_bps.to_u64(), BPS_SCALE)?
+            curr_raw_at_prev - prev_mm_at_max
+        }
+        let raw_at_max: u64 = mul_div_ceil_u64(inp.max_notional, inp.mm_bps.to_u64(), BPS_SCALE)?
+        out.push(MarginTier {
+            max_notional: inp.max_notional,
+            im_bps: inp.im_bps,
+            mm_bps: inp.mm_bps,
+            maintenance_amount: maint_amt,
+        })
+        prev_max = inp.max_notional
+        prev_mm_at_max = raw_at_max - maint_amt
+        prev_im_bps = inp.im_bps
+        prev_mm_bps = inp.mm_bps
+    }
+    out
+}
+
+/// Strictly validates a [`MarketSpec`]:
+/// - `1 <= max_leverage <= 10_000`, `fee_bps < 10_000`, `tick_size > 0`, non-empty `tiers`
+/// - `tiers[0].im_bps >= ceil(10_000 / max_leverage)` so tier 0 never exceeds `max_leverage`
+/// - Strictly ascending `max_notional`, `0 < mm_bps < im_bps <= 10_000`, non-decreasing rates
+/// - Exact continuous `maintenance_amount` at every tier boundary (`tiers[0].maintenance_amount == 0`,
+///   and `tiers[i].maintenance_amount == ceil(prev_max * curr_mm_bps / 10_000) - prev_mm_at_max`),
+///   guaranteeing exact continuity, convexity, and monotonicity of tiered maintenance margin.
+pub fn validate_market_spec(spec: MarketSpec) fails { Error } {
+    if spec.max_leverage == 0u32 || spec.max_leverage.to_u64() > BPS_SCALE {
+        fail Error.InvalidMarketSpec
+    }
+    if spec.fee_bps.to_u64() >= BPS_SCALE || spec.tick_size == 0 || spec.tiers.is_empty() {
+        fail Error.InvalidMarketSpec
+    }
+    let min_im_bps: u64 = mul_div_ceil_u64(1, BPS_SCALE, spec.max_leverage.to_u64())?
+    if spec.tiers[0].im_bps.to_u64() < min_im_bps {
+        fail Error.InvalidMarketSpec
+    }
+
+    let prev_mm_at_max: u64 = 0
+    for i in 0..spec.tiers.len() {
+        let tier: MarginTier = spec.tiers[i]
+        if tier.max_notional == 0 || tier.mm_bps == 0u32 || tier.mm_bps >= tier.im_bps || tier.im_bps.to_u64() > BPS_SCALE {
+            fail Error.InvalidTier
+        }
+        let _ = mul_div_ceil_u64(tier.max_notional, tier.im_bps.to_u64(), BPS_SCALE)?
+        if i == 0 {
+            if tier.maintenance_amount != 0 {
+                fail Error.InvalidTier
+            }
+        } else {
+            let prev: MarginTier = spec.tiers[i - 1]
+            if tier.max_notional <= prev.max_notional || tier.mm_bps < prev.mm_bps || tier.im_bps < prev.im_bps {
+                fail Error.InvalidTier
+            }
+            let curr_raw_at_prev: u64 = mul_div_ceil_u64(prev.max_notional, tier.mm_bps.to_u64(), BPS_SCALE)?
+            let expected_maint: u64 = curr_raw_at_prev - prev_mm_at_max
+            if tier.maintenance_amount != expected_maint {
+                fail Error.InvalidTier
+            }
+        }
+        let raw_at_max: u64 = mul_div_ceil_u64(tier.max_notional, tier.mm_bps.to_u64(), BPS_SCALE)?
+        prev_mm_at_max = raw_at_max - tier.maintenance_amount
+    }
+}
+
+/// Computes conservative position notional `ceil(qty * price / QTY_SCALE)`.
+pub fn position_notional(qty: u64, price: u64) -> u64 fails { Error } {
+    mul_div_ceil_u64(qty, price, QTY_SCALE)?
+}
+
+/// Internal tier selector assuming `spec` has already been validated.
+priv fn select_tier_unchecked(spec: MarketSpec, notional: u64) -> MarginTier fails { Error } {
+    for i in 0..spec.tiers.len() {
+        let tier: MarginTier = spec.tiers[i]
+        if notional <= tier.max_notional {
+            return tier
+        }
+    }
+    fail Error.MaxNotionalExceeded
+}
+
+/// Selects the active [`MarginTier`] for `notional`, failing with `Error.MaxNotionalExceeded`
+/// if `notional` exceeds the highest tier's `max_notional`.
+pub fn select_tier(spec: MarketSpec, notional: u64) -> MarginTier fails { Error } {
+    validate_market_spec(spec)?
+    select_tier_unchecked(spec, notional)?
+}
+
+/// Computes conservative required initial margin `ceil(notional * tier.im_bps / 10_000)`.
+pub fn initial_margin(spec: MarketSpec, notional: u64) -> u64 fails { Error } {
+    let tier: MarginTier = select_tier(spec, notional)?
+    mul_div_ceil_u64(notional, tier.im_bps.to_u64(), BPS_SCALE)?
+}
+
+/// Computes conservative continuous tiered maintenance margin:
+/// `ceil(notional * tier.mm_bps / 10_000) - tier.maintenance_amount`.
+pub fn maintenance_margin(spec: MarketSpec, notional: u64) -> u64 fails { Error } {
+    let tier: MarginTier = select_tier(spec, notional)?
+    let raw: u64 = mul_div_ceil_u64(notional, tier.mm_bps.to_u64(), BPS_SCALE)?
+    raw - tier.maintenance_amount
+}

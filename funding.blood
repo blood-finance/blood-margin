@@ -1,0 +1,191 @@
+namespace blood_margin
+
+/// Per-position signed funding settlement cashflow (negative = paid, positive = received).
+@derive(Copy, Eq, Hash, Show)
+pub struct FundingCashflow {
+    pub position_idx: u64
+    pub market_id: u32
+    pub side: PositionSide
+    pub cashflow: i64
+}
+
+/// Complete funding rate settlement result with explicit rounding-dust accounting and
+/// exact zero-sum conservation (`sum(cashflows) + protocol_dust == 0`).
+@derive(Eq, Hash, Show)
+pub struct FundingSettlement {
+    pub mark_price: u64
+    pub funding_rate_scaled: i64
+    pub cashflows: Vec<FundingCashflow>
+    pub total_paid: u64
+    pub total_received: u64
+    pub protocol_dust: i64
+}
+
+/// Deterministic Auto-Deleveraging (ADL) priority ranking entry.
+///
+/// Higher `score` (`pnl_pct_bps * effective_leverage_bps`) is deleveraged first; equal scores
+/// tie-break deterministically by ascending `position_idx`.
+@derive(Copy, Eq, Hash, Show)
+pub struct AdlRankEntry {
+    pub position_idx: u64
+    pub market_id: u32
+    pub side: PositionSide
+    pub pnl_pct_bps: i64
+    pub effective_leverage_bps: u64
+    pub score: i64
+}
+
+/// Settles a periodic perpetual funding payment across `positions` at `mark_price` using
+/// `funding_rate_scaled` (scaled by `FUNDING_SCALE = 10^9`, e.g., `+100_000` = `+0.01%`).
+///
+/// - Positive rate: Longs pay, Shorts receive.
+/// - Negative rate: Shorts pay, Longs receive.
+/// - Zero rate: all cashflows and `protocol_dust` are `0`.
+/// - Exact 192-by-128 widening arithmetic rounds payer debits **up (`ceil`)** and receiver
+///   credits **down (`floor`)** with zero double-rounding, guaranteeing:
+///   - `sum(cashflows) + protocol_dust == 0` identically, and
+///   - `protocol_dust >= 0` (at most `positions.len()` micro-units) whenever long and short open
+///     interest are balanced.
+pub fn settle_funding(
+    positions: [Position],
+    mark_price: u64,
+    funding_rate_scaled: i64,
+) -> FundingSettlement fails { Error } {
+    if mark_price == 0 {
+        fail Error.InvalidPrice
+    }
+    let abs_rate: u64 = funding_rate_scaled.unsigned_abs()
+    let denom: Wide128 = mul_u64_wide(QTY_SCALE, FUNDING_SCALE)
+
+    let cashflows: Vec<FundingCashflow> = Vec.with_capacity(positions.len())
+    let total_paid: u64 = 0
+    let total_received: u64 = 0
+    let net_sum: i64 = 0i64
+
+    for i in 0..positions.len() {
+        let pos: Position = positions[i]
+        let is_payer: bool = match pos.side {
+            PositionSide.Long => funding_rate_scaled > 0i64
+            PositionSide.Short => funding_rate_scaled < 0i64
+        }
+        let qp: Wide128 = mul_u64_wide(pos.qty, mark_price)
+        let num: Wide192 = mul_wide128_by_u64(qp, abs_rate)
+        let amount: u64 = div_round_u192_by_u128(num, denom, is_payer)?
+        let cf: i64 = if is_payer {
+            total_paid = total_paid.checked_add(amount) catch { _ => fail Error.Overflow }
+            signed_from_magnitude(true, amount)?
+        } else {
+            total_received = total_received.checked_add(amount) catch { _ => fail Error.Overflow }
+            signed_from_magnitude(false, amount)?
+        }
+        net_sum = net_sum.checked_add(cf) catch { _ => fail Error.Overflow }
+        cashflows.push(FundingCashflow {
+            position_idx: i,
+            market_id: pos.market_id,
+            side: pos.side,
+            cashflow: cf,
+        })
+    }
+
+    let protocol_dust: i64 = 0i64.checked_sub(net_sum) catch { _ => fail Error.Overflow }
+    FundingSettlement {
+        mark_price,
+        funding_rate_scaled,
+        cashflows,
+        total_paid,
+        total_received,
+        protocol_dust,
+    }
+}
+
+/// Deterministically ranks open positions for Auto-Deleveraging (ADL) priority.
+///
+/// For each non-zero position:
+/// - `pnl_pct_bps = floor(unrealized_pnl * 10_000 / entry_notional)`
+/// - `effective_leverage_bps = floor(mark_notional * 10_000 / position_equity)` when
+///   `position_equity > 0`, or `spec.max_leverage * 10_000` when `position_equity <= 0`, where
+///   `position_equity = margin_base + unrealized_pnl` (`margin_base` is `isolated_collateral`
+///   for `Isolated` positions and `initial_margin(entry_notional)` for `Cross` positions).
+/// - `score = pnl_pct_bps * effective_leverage_bps` (checked `i64` multiplication).
+///
+/// Returns entries sorted in descending order of `score` with deterministic tie-breaking by
+/// ascending `position_idx`.
+pub fn rank_adl_candidates(
+    positions: [Position],
+    specs: [MarketSpec],
+    mark_prices: [u64],
+) -> Vec<AdlRankEntry> fails { Error } {
+    if specs.len() != mark_prices.len() {
+        fail Error.MismatchedLengths
+    }
+    let market_index: Map<u32, u64> = Map.new()
+    for i in 0..specs.len() {
+        validate_market_spec(specs[i])?
+        if mark_prices[i] == 0 {
+            fail Error.InvalidPrice
+        }
+        let mid: u32 = specs[i].market_id
+        if market_index.lookup(mid) is .Some(_) {
+            fail Error.DuplicateMarket
+        }
+        market_index.insert(mid, i)
+    }
+
+    let entries: Vec<AdlRankEntry> = Vec.with_capacity(positions.len())
+    for i in 0..positions.len() {
+        let pos: Position = positions[i]
+        let .Some(spec_idx) = market_index.lookup(pos.market_id) else {
+            fail Error.MarketNotFound
+        }
+        if pos.qty == 0 {
+            continue
+        }
+        let spec: MarketSpec = specs[spec_idx]
+        let mark_price: u64 = mark_prices[spec_idx]
+        let upnl: i64 = unrealized_pnl(pos, mark_price)?
+        let entry_notional: u64 = position_notional(pos.qty, pos.entry_price)?
+        let mark_notional: u64 = position_notional(pos.qty, mark_price)?
+
+        let pnl_pct_bps: i64 = mul_div_floor_i64(upnl, BPS_SCALE.to_i64(), entry_notional)?
+
+        let margin_base: u64 = match pos.mode {
+            MarginMode.Isolated => pos.isolated_collateral
+            MarginMode.Cross => {
+                let tier: MarginTier = select_tier_unchecked(spec, entry_notional)?
+                mul_div_ceil_u64(entry_notional, tier.im_bps.to_u64(), BPS_SCALE)?
+            }
+        }
+        let margin_base_i64: i64 = u64_to_i64_checked(margin_base)?
+        let equity: i64 = margin_base_i64.checked_add(upnl) catch { _ => fail Error.Overflow }
+
+        let eff_lev_bps: u64 = if equity > 0i64 {
+            mul_div_floor_u64(mark_notional, BPS_SCALE, equity.to_u64())?
+        } else {
+            spec.max_leverage.to_u64() * BPS_SCALE
+        }
+        let eff_lev_i64: i64 = u64_to_i64_checked(eff_lev_bps)?
+        let score: i64 = pnl_pct_bps.checked_mul(eff_lev_i64) catch { _ => fail Error.Overflow }
+
+        entries.push(AdlRankEntry {
+            position_idx: i,
+            market_id: pos.market_id,
+            side: pos.side,
+            pnl_pct_bps,
+            effective_leverage_bps: eff_lev_bps,
+            score,
+        })
+    }
+
+    // Deterministic stable insertion sort: descending score; stability preserves ascending
+    // `position_idx` tie-breaking because `entries` is populated in ascending index order.
+    for i in 1..entries.len() {
+        let key: AdlRankEntry = entries[i]
+        let j: u64 = i
+        while j > 0 && key.score > entries[j - 1].score {
+            entries[j] = entries[j - 1]
+            j -= 1
+        }
+        entries[j] = key
+    }
+    entries
+}
