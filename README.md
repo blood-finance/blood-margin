@@ -48,6 +48,25 @@ The negative-rate case (`-0.015%`, `-150_000`) obeys the same runtime invariant 
 blood pkg add github:blood-finance/blood-margin@v0.1.0 --name blood_margin
 ```
 
+Or pin directly in `package.blood` with zero ambient capabilities:
+
+```blood
+deps: [
+    Dep {
+        name: "blood_margin"
+        source: .Git {
+            url: "https://github.com/blood-finance/blood-margin"
+            tag: "v0.1.0"
+        }
+        caps: []
+    }
+]
+```
+
+```sh
+blood pkg lock && blood map blood_margin
+```
+
 ## Quick Example
 
 ```blood
@@ -125,7 +144,7 @@ blood bench --samples 10 --min-ms 150
 
 ## Contributing & Security
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+See [AGENTS.md](AGENTS.md) (for coding agents & fast repo orientation), [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md).
 
 ## License
 
